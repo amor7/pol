@@ -111,8 +111,9 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		if mode == "" {
 			mode = config.ModeTLS
 		}
-		nr := &config.Relay{Server: tok.Server, Fingerprint: tok.Fingerprint, Secret: tok.Secret, SNI: tok.SNI, Conns: 2, Ports: []config.Forward{{Mode: mode}}}
-		next = startTunnels(ctx, nr, cfg.Dir(), log)
+		nu := &config.Upstream{Server: tok.Server, Fingerprint: tok.Fingerprint, Secret: tok.Secret, SNI: tok.SNI, Conns: 2}
+		next = startTunnels(ctx, nu, cfg.Dir(), log)
+		next.use([]config.Forward{{Mode: mode}})
 		d := next.get(mode)
 		if d == nil {
 			return fmt.Errorf("the next hop's mode %q cannot be used here", mode)
@@ -239,7 +240,7 @@ type mode struct {
 type tunnels struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
-	r       *config.Relay
+	r       *config.Upstream
 	log     *slog.Logger
 	mu      sync.Mutex
 	modes   map[string]*mode
@@ -248,7 +249,10 @@ type tunnels struct {
 	mux     *tunnel.Client
 }
 
-func startTunnels(ctx context.Context, r *config.Relay, dir string, log *slog.Logger) *tunnels {
+// startTunnels sets up every way to one server; use then warms the modes
+// its ports need.
+func startTunnels(ctx context.Context, r *config.Upstream, dir string, log *slog.Logger) *tunnels {
+	log = log.With("to", r.NameOf())
 	ctx, cancel := context.WithCancel(ctx)
 	host, _, _ := net.SplitHostPort(r.Server)
 	extra := r.Extra.Resolve(config.PortOf(r.Server))
@@ -341,11 +345,10 @@ func startTunnels(ctx context.Context, r *config.Relay, dir string, log *slog.Lo
 			})
 		}
 	}
-	t.use(r)
 	return t
 }
 
-func viaNote(r *config.Relay) string {
+func viaNote(r *config.Upstream) string {
 	if r.CDN != nil {
 		s := "through " + r.CDN.Host
 		if r.CDN.Addr != "" {
@@ -376,8 +379,8 @@ func (t *tunnels) get(name string) relay.Dialer {
 }
 
 // use warms the modes the ports use and sets up the auto pickers they name.
-func (t *tunnels) use(r *config.Relay) {
-	for _, f := range r.Ports {
+func (t *tunnels) use(ports []config.Forward) {
+	for _, f := range ports {
 		name := f.ModeOf()
 		if strings.HasPrefix(name, config.ModeAuto) {
 			t.mu.Lock()
@@ -439,7 +442,7 @@ func (t *tunnels) dialers() map[string]relay.Dialer {
 	return d
 }
 
-func (t *tunnels) status(r *config.Relay) []tunnel.ModeStatus {
+func (t *tunnels) status(r *config.Upstream) []tunnel.ModeStatus {
 	var out []tunnel.ModeStatus
 	t.mu.Lock()
 	autos := make([]*tunnel.Auto, 0, len(t.autos))
@@ -510,28 +513,76 @@ func (t *tunnels) stop() {
 	time.AfterFunc(time.Minute, old.Close)
 }
 
+// fleet is the tunnels to every server abroad, the first one first.
+type fleet struct {
+	order []string
+	by    map[string]*tunnels
+}
+
+func startFleet(ctx context.Context, r *config.Relay, dir string, log *slog.Logger) *fleet {
+	f := &fleet{by: map[string]*tunnels{}}
+	for _, u := range r.Servers() {
+		t := startTunnels(ctx, u, dir, log)
+		t.use(r.PortsOf(u.NameOf()))
+		f.order = append(f.order, u.NameOf())
+		f.by[u.NameOf()] = t
+	}
+	return f
+}
+
+// get is a server's tunnels; "" is the first server's.
+func (f *fleet) get(name string) *tunnels {
+	if name == "" && len(f.order) > 0 {
+		name = f.order[0]
+	}
+	return f.by[name]
+}
+
+// dialers is every way out, keyed as config.Forward.Route keys them: the
+// first server's by mode alone and by mode@name, the others' by mode@name.
+func (f *fleet) dialers() map[string]relay.Dialer {
+	out := map[string]relay.Dialer{}
+	for i, name := range f.order {
+		for k, d := range f.by[name].dialers() {
+			out[k+"@"+name] = d
+			if i == 0 {
+				out[k] = d
+			}
+		}
+	}
+	return out
+}
+
+func (f *fleet) stop() {
+	for _, t := range f.by {
+		t.stop()
+	}
+}
+
 func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	started := time.Now().Unix()
 	var mu sync.Mutex
 	r := cfg.Relay
-	t := startTunnels(ctx, r, cfg.Dir(), log)
-	mgr := relay.New(t.dialers(), log)
-	mgr.Apply(r.Ports)
-	// The reverse listener comes up a moment after the rest; hand it to the
+	fl := startFleet(ctx, r, cfg.Dir(), log)
+	mgr := relay.New(fl.dialers(), log)
+	mgr.Apply(routed(r))
+	// A reverse listener comes up a moment after the rest; hand it to the
 	// ports once it is there.
 	watchReverse := func(t *tunnels) {
 		for range 40 {
 			time.Sleep(250 * time.Millisecond)
 			if t.get(config.ModeReverse) != nil {
 				mu.Lock()
-				mgr.SetDialers(t.dialers())
+				mgr.SetDialers(fl.dialers())
 				mu.Unlock()
 				return
 			}
 		}
 	}
-	if r.Reverse != nil {
-		go watchReverse(t)
+	for _, u := range r.Servers() {
+		if u.Reverse != nil {
+			go watchReverse(fl.get(u.NameOf()))
+		}
 	}
 	modTime := func() time.Time {
 		if fi, err := os.Stat(cfg.Path()); err == nil {
@@ -552,28 +603,53 @@ func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		mu.Lock()
 		defer mu.Unlock()
 		nr := c.Relay
-		if tunnelChanged(r, nr) {
-			log.Info("tunnel settings changed, reconnecting", "server", nr.Server)
-			t.stop()
-			t = startTunnels(ctx, nr, cfg.Dir(), log)
-			if nr.Reverse != nil {
-				go watchReverse(t)
-			}
-		} else {
-			t.use(nr)
+		// Reverse ports must be free before new tunnels try to take them,
+		// so what goes is stopped before what comes is started.
+		keep := map[string]*config.Upstream{}
+		for _, u := range nr.Servers() {
+			keep[u.NameOf()] = u
 		}
-		mgr.SetDialers(t.dialers())
-		mgr.Apply(nr.Ports)
+		for name, t := range fl.by {
+			if nu, ok := keep[name]; !ok || tunnelChanged(t.r, nu) {
+				if ok {
+					log.Info("tunnel settings changed, reconnecting", "to", name, "server", nu.Server)
+				} else {
+					log.Info("server removed", "to", name)
+				}
+				t.stop()
+				delete(fl.by, name)
+			}
+		}
+		nf := &fleet{by: map[string]*tunnels{}}
+		for _, u := range nr.Servers() {
+			name := u.NameOf()
+			t, ok := fl.by[name]
+			if !ok {
+				t = startTunnels(ctx, u, cfg.Dir(), log)
+				if u.Reverse != nil {
+					defer func(t *tunnels) { go watchReverse(t) }(t)
+				}
+			}
+			t.r = u
+			t.use(nr.PortsOf(name))
+			nf.order = append(nf.order, name)
+			nf.by[name] = t
+		}
+		fl = nf
+		mgr.SetDialers(fl.dialers())
+		mgr.Apply(routed(nr))
 		r = nr
-		t.r = nr
 		lastMod = modTime()
 		return nil
 	}
 
-	speed := func(name string, mb, streams int) (float64, float64, error) {
+	speed := func(server, name string, mb, streams int) (float64, float64, error) {
 		mu.Lock()
-		cur := t
+		cur := fl.get(server)
 		mu.Unlock()
+		if cur == nil {
+			return 0, 0, errors.New("there is no server named " + server)
+		}
 		switch {
 		case name == config.ModeDirect:
 			return 0, 0, errors.New("direct mode goes straight to your service - nothing of pol's to measure")
@@ -602,13 +678,21 @@ func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		err := ctl.Serve(ctx, func() ctl.Status {
 			mu.Lock()
 			defer mu.Unlock()
-			return ctl.Status{Role: config.RoleRelay, Version: buildinfo.Version, Started: started, Target: r.Server, Modes: t.status(r), Ports: mgr.Status()}
+			st := ctl.Status{Role: config.RoleRelay, Version: buildinfo.Version, Started: started, Target: r.Server, Ports: mgr.Status()}
+			for _, name := range fl.order {
+				t := fl.by[name]
+				st.Servers = append(st.Servers, ctl.ServerStatus{Name: name, Target: t.r.Server, Modes: t.status(t.r)})
+			}
+			if len(st.Servers) > 0 {
+				st.Modes = st.Servers[0].Modes
+			}
+			return st
 		}, reload, speed)
 		if err != nil {
 			log.Warn("control socket unavailable", "err", err)
 		}
 	}()
-	log.Info("relay is up", "server", r.Server, "ports", len(r.Ports))
+	log.Info("relay is up", "servers", strings.Join(r.Names(), ", "), "ports", len(r.Ports))
 
 	// Edits made by hand are picked up too, a moment after the file changes.
 	tick := time.NewTicker(2 * time.Second)
@@ -617,6 +701,9 @@ func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		select {
 		case <-ctx.Done():
 			mgr.Close()
+			mu.Lock()
+			fl.stop()
+			mu.Unlock()
 			return nil
 		case <-tick.C:
 			mu.Lock()
@@ -634,8 +721,20 @@ func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 }
 
-// tunnelChanged reports whether the tunnels must be rebuilt.
-func tunnelChanged(a, b *config.Relay) bool {
+// routed is the ports with their server always named, so a port's route
+// stays the same when servers are reordered and only changes (cutting its
+// users over) when it really goes through another server.
+func routed(r *config.Relay) []config.Forward {
+	out := make([]config.Forward, len(r.Ports))
+	for i, f := range r.Ports {
+		f.Server = r.ServerOf(f)
+		out[i] = f
+	}
+	return out
+}
+
+// tunnelChanged reports whether a server's tunnels must be rebuilt.
+func tunnelChanged(a, b *config.Upstream) bool {
 	same := func(x, y any) bool { return fmt.Sprintf("%+v", x) == fmt.Sprintf("%+v", y) }
 	if a.Server != b.Server || a.Fingerprint != b.Fingerprint || a.Secret != b.Secret || a.SNI != b.SNI || a.Conns != b.Conns || a.SplitConns != b.SplitConns || a.Camo != b.Camo {
 		return true

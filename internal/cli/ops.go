@@ -28,7 +28,7 @@ import (
 
 // ---------------------------------------------------------------- status
 
-func cmdStatus(path string) error {
+func cmdStatus(path string, a []string) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
@@ -90,16 +90,63 @@ func cmdStatus(path string) error {
 		return nil
 	}
 
-	lines = append(lines, "server   "+cyan(st.Target), "")
+	r := cfg.Relay
+	servers := st.Servers
+	if len(servers) == 0 { // a service from before 1.6 still running
+		servers = []ctl.ServerStatus{{Name: r.NameOf(), Target: st.Target, Modes: st.Modes}}
+	}
+	_, all := parseOpts(a).flags["all"]
+	if len(servers) == 1 {
+		lines = append(lines, "server   "+cyan(servers[0].Target), "")
+		lines = append(lines, modeLines(r, servers[0], true)...)
+	} else {
+		// Several servers: each one's modes its ports use, the rest on --all.
+		lines = append(lines, fmt.Sprintf("servers  %d abroad", len(servers)))
+		for _, s := range servers {
+			lines = append(lines, "", bold(s.Name)+"  "+cyan(s.Target))
+			ls := modeLines(r, s, all)
+			if len(ls) == 0 {
+				ls = []string{dim("no ports through it yet - `pol add <port> --server " + s.Name + "`")}
+			}
+			lines = append(lines, ls...)
+		}
+		if !all {
+			lines = append(lines, "", dim("only the modes in use are shown - `pol status --all` shows every one"))
+		}
+	}
+	if config.SmallUDPBuffers() {
+		lines = append(lines, "", yellow("! "+config.SmallBuffersHint))
+	}
+	box("pol relay", lines)
+	live := map[string]relay.PortStatus{}
+	for _, p := range st.Ports {
+		live[statusKey(p)] = p
+	}
+	fmt.Println()
+	if len(r.Ports) > 0 {
+		fmt.Println(portTable(r, live))
+	} else {
+		info("no ports forwarded yet - add one with `pol add 2088`")
+	}
+	return nil
+}
+
+// modeLines is one server's modes for `pol status`: every mode, or only
+// those its ports use (and auto's).
+func modeLines(r *config.Relay, s ctl.ServerStatus, all bool) []string {
 	used := map[string]int{}
-	for _, f := range cfg.Relay.Ports {
+	for _, f := range r.PortsOf(s.Name) {
 		used[f.ModeOf()]++
 	}
 	modeW := 9
-	for _, m := range st.Modes {
+	for _, m := range s.Modes {
 		modeW = max(modeW, len(m.Mode)+1)
 	}
-	for _, m := range st.Modes {
+	var lines []string
+	for _, m := range s.Modes {
+		if !all && used[m.Mode] == 0 {
+			continue
+		}
 		state := ""
 		switch {
 		case m.Up:
@@ -130,21 +177,7 @@ func cmdStatus(path string) error {
 		}
 		lines = append(lines, fmt.Sprintf("%-*s %-8s %s", modeW, m.Mode, ports, state))
 	}
-	if config.SmallUDPBuffers() {
-		lines = append(lines, "", yellow("! "+config.SmallBuffersHint))
-	}
-	box("pol relay", lines)
-	live := map[string]relay.PortStatus{}
-	for _, p := range st.Ports {
-		live[statusKey(p)] = p
-	}
-	fmt.Println()
-	if len(cfg.Relay.Ports) > 0 {
-		fmt.Println(portTable(cfg.Relay.Ports, live))
-	} else {
-		info("no ports forwarded yet - add one with `pol add 2088`")
-	}
-	return nil
+	return lines
 }
 
 func shorten(s string, n int) string {
@@ -156,26 +189,42 @@ func shorten(s string, n int) string {
 
 // ---------------------------------------------------------------- tests
 
-func relayClient(path string) (*tunnel.Client, *config.Relay, error) {
-	cfg, err := config.Load(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if cfg.Role != config.RoleRelay {
-		return nil, nil, errors.New("run this on the relay (the Iran server)")
-	}
-	r := cfg.Relay
-	return tunnel.NewClient(r.Server, r.Fingerprint, r.Secret, r.SNI, 1, quietLog()), r, nil
-}
-
-func cmdPing(path string) error {
-	c, r, err := relayClient(path)
+func cmdPing(path string, a []string) error {
+	cfg, err := loadRelay(path)
 	if err != nil {
 		return err
 	}
+	r := cfg.Relay
+	targets := r.Servers()
+	if len(a) > 0 {
+		u := r.Lookup(strings.ToLower(a[0]))
+		if u == nil {
+			return unknownServer(r, a[0])
+		}
+		targets = []*config.Upstream{u}
+	}
+	var failed []string
+	for _, u := range targets {
+		if err := pingOne(r, u); err != nil {
+			failed = append(failed, u.NameOf())
+			errf("%v", err)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("no answer from %s", strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+func pingOne(r *config.Relay, u *config.Upstream) error {
+	c := tunnel.NewClient(u.Server, u.Fingerprint, u.Secret, u.SNI, 1, quietLog())
 	defer c.Close()
 	fmt.Println()
-	info("pinging %s through the tunnel", r.Server)
+	who := u.Server
+	if r.Multi() {
+		who = bold(u.NameOf()) + " (" + u.Server + ")"
+	}
+	info("pinging %s through the tunnel", who)
 	var best, sum time.Duration
 	n := 0
 	ms := func(d time.Duration) string { return fmt.Sprintf("%.1f ms", float64(d)/1e6) }
@@ -201,7 +250,7 @@ func cmdPing(path string) error {
 		time.Sleep(300 * time.Millisecond)
 	}
 	if n == 0 {
-		return errors.New("the tunnel does not answer")
+		return fmt.Errorf("%s does not answer through the tunnel", u.NameOf())
 	}
 	okf("best %s, average %s", ms(best), ms(sum/time.Duration(n)))
 	return nil
@@ -226,20 +275,28 @@ func cmdSpeed(path string, a []string) error {
 	if err != nil {
 		return err
 	}
+	u, err := serverFlag(cfg.Relay, o)
+	if err != nil {
+		return err
+	}
 	var modes []string
 	if m := o.flags["mode"]; m != "" {
 		if !config.ValidMode(m) || m == config.ModeDirect {
-			return fmt.Errorf("measure one of: %s", strings.Join(measurable(cfg.Relay), ", "))
+			return fmt.Errorf("measure one of: %s", strings.Join(measurable(u), ", "))
 		}
 		modes = []string{m}
 	} else {
-		modes = measurable(cfg.Relay)
+		modes = measurable(u)
 	}
 	if _, err := ctl.Get(); err != nil {
 		return err
 	}
 	fmt.Println()
-	info("%d MB each way per mode, %d connections at once, to %s", mb, speedStreams, cfg.Relay.Server)
+	to := u.Server
+	if cfg.Relay.Multi() {
+		to = bold(u.NameOf()) + " (" + u.Server + ")"
+	}
+	info("%d MB each way per mode, %d connections at once, to %s", mb, speedStreams, to)
 	fmt.Println()
 	fmt.Printf("   %s\n", dim(fmt.Sprintf("%-10s %16s %16s   %s", "MODE", "DOWNLOAD", "UPLOAD", "TRAFFIC")))
 	var results []ctl.SpeedResult
@@ -247,7 +304,7 @@ func cmdSpeed(path string, a []string) error {
 		if color {
 			fmt.Printf("   %-10s %s", m, dim("measuring..."))
 		}
-		r, err := ctl.Speed(m, mb, speedStreams)
+		r, err := ctl.Speed(u.NameOf(), m, mb, speedStreams)
 		if color {
 			fmt.Print("\r\033[K")
 		}
@@ -268,13 +325,16 @@ func cmdSpeed(path string, a []string) error {
 		okf("fastest here: %s (%s down, %s up)", bold(b.Mode), mbit(b.Down), mbit(b.Up))
 		info("switch a port to it with `pol mode <port> %s`", b.Mode)
 	}
+	if cfg.Relay.Multi() && o.flags["server"] == "" {
+		info("that was %s; measure another with `pol speedtest --server <name>`", u.NameOf())
+	}
 	fmt.Println()
 	info("direct mode is not measured: it goes straight to your service, nothing of pol's in between.")
 	return nil
 }
 
 // measurable is every mode the speed test can try on this relay.
-func measurable(r *config.Relay) []string {
+func measurable(r *config.Upstream) []string {
 	var out []string
 	for _, m := range config.Modes {
 		switch {
@@ -335,6 +395,10 @@ func cmdToken(path string, a []string) error {
 	fmt.Println("   " + dim("Or install and connect in one go on the Iran server:"))
 	fmt.Println()
 	fmt.Println("   " + installCmd + " relay " + tok.String())
+	fmt.Println()
+	fmt.Println("   " + dim("A relay already connected to another server can use this one too:"))
+	fmt.Println()
+	fmt.Println("   pol server add <name> " + tok.String())
 	fmt.Println()
 	return nil
 }
@@ -527,8 +591,11 @@ func cmdUninstall(path string) error {
 		var fs []config.Forward
 		if cfg.Relay != nil {
 			fs = append(fs, cfg.Relay.Ports...)
-			if cfg.Relay.Reverse != nil {
-				if _, p, err := net.SplitHostPort(cfg.Relay.Reverse.Listen); err == nil {
+			for _, u := range cfg.Relay.Servers() {
+				if u.Reverse == nil {
+					continue
+				}
+				if _, p, err := net.SplitHostPort(u.Reverse.Listen); err == nil {
 					n, _ := strconv.Atoi(p)
 					fs = append(fs, config.Forward{Listen: n})
 				}

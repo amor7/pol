@@ -60,7 +60,7 @@ func cmdAdd(path string, a []string) error {
 	}
 	o := parseOpts(a)
 	if len(o.pos) == 0 {
-		return errors.New("usage: pol add <port>... [--mode M] [--udp|--both]   e.g. pol add 2088   pol add 2088:443   pol add 443/udp --mode quic")
+		return errors.New("usage: pol add <port>... [--mode M] [--udp|--both] [--server N]   e.g. pol add 2088   pol add 2088:443   pol add 2089 --server de")
 	}
 	mode, err := modeFlag(o)
 	if err != nil {
@@ -75,6 +75,20 @@ func cmdAdd(path string, a []string) error {
 		return err
 	}
 	r := cfg.Relay
+	server := ""
+	if _, given := o.flags["server"]; given {
+		u, err := serverFlag(r, o)
+		if err != nil {
+			return err
+		}
+		server = u.NameOf()
+	}
+	via := func(f config.Forward) string {
+		if !r.Multi() {
+			return ""
+		}
+		return " via " + r.ServerOf(f)
+	}
 	var added []config.Forward
 	for _, f := range fs {
 		if i, ok := r.Find(f.Listen, f.ProtoName()); ok {
@@ -82,15 +96,20 @@ func cmdAdd(path string, a []string) error {
 			if mode != "" {
 				r.Ports[i].Mode = mode
 			}
+			if server != "" {
+				r.Ports[i].Server = server
+			}
 			r.Ports[i].Target = f.Target
+			r.Tidy()
 			if r.Ports[i] == old {
-				info("%s already forwards to %s (%s)", f.Key(), f.Target, old.ModeOf())
+				info("%s already forwards to %s (%s%s)", f.Key(), f.Target, old.ModeOf(), via(old))
 				continue
 			}
-			okf("%s now forwards to %s (%s)", f.Key(), f.Target, r.Ports[i].ModeOf())
+			okf("%s now forwards to %s (%s%s)", f.Key(), f.Target, r.Ports[i].ModeOf(), via(r.Ports[i]))
 			continue
 		}
 		f.Mode = mode
+		f.Server = server
 		if f.Mode == "" {
 			f.Mode = config.DefaultMode
 		}
@@ -104,6 +123,7 @@ func cmdAdd(path string, a []string) error {
 		r.Ports = append(r.Ports, f)
 		added = append(added, f)
 	}
+	r.Tidy()
 	if err := cfg.Save(); err != nil {
 		return err
 	}
@@ -112,7 +132,7 @@ func cmdAdd(path string, a []string) error {
 		return err
 	}
 	if len(added) > 0 {
-		showPorts(added)
+		showPorts(r, added)
 	}
 	return nil
 }
@@ -223,22 +243,34 @@ func cmdMode(path string, a []string) error {
 		return err
 	}
 	okf("%s now in %s mode - its users were reconnected through it at once", strings.Join(changed, ", "), bold(mode))
-	modeHints(cfg, mode)
+	// The hints are about the servers those ports go through.
+	seen := map[string]bool{}
+	for _, f := range r.Ports {
+		n := r.ServerOf(f)
+		if f.ModeOf() == mode && !seen[n] {
+			seen[n] = true
+			modeHints(r, r.Lookup(n), mode)
+		}
+	}
 	return nil
 }
 
-// modeHints says what a mode still needs.
-func modeHints(cfg *config.Config, mode string) {
+// modeHints says what a mode still needs on one server.
+func modeHints(r *config.Relay, u *config.Upstream, mode string) {
+	if u == nil {
+		return
+	}
+	arg := serverArg(r, u)
 	switch mode {
 	case config.ModeReverse:
-		if cfg.Relay.Reverse == nil {
-			warnf("reverse mode needs setting up first: `pol reverse`")
+		if u.Reverse == nil {
+			warnf("reverse mode needs setting up first%s: `pol reverse%s`", forWhich(r, u), arg)
 		}
 	case config.ModeDirect:
 		info("direct mode connects straight to the server: the port must be open to the internet there")
 	case config.ModeWS:
-		if cfg.Relay.CDN == nil {
-			info("ws goes straight to the server; `pol cdn <domain>` sends it through Cloudflare instead")
+		if u.CDN == nil {
+			info("ws goes straight to the server; `pol cdn <domain>%s` sends it through Cloudflare instead", arg)
 		}
 	case config.ModeQUIC:
 		info("quic uses UDP on the tunnel port - open it in the server provider's firewall if there is one")
@@ -248,11 +280,11 @@ func modeHints(cfg *config.Config, mode string) {
 			info("faketcp needs Linux and iptables on both servers")
 		}
 	case config.ModeDNS:
-		if cfg.Relay.DNS == nil {
-			warnf("dns mode needs setting up first: `pol dns <domain>` on both servers")
+		if u.DNS == nil {
+			warnf("dns mode needs setting up first%s: `pol dns <domain>%s` here and `pol dns <domain>` on the server", forWhich(r, u), arg)
 		}
 	case config.ModeCamo:
-		info("camo borrows the TLS of %s - `pol camo` changes it (on both servers)", orDefault(cfg.Relay.Camo, "www.microsoft.com"))
+		info("camo borrows the TLS of %s - `pol camo` changes it (on both servers)", orDefault(u.Camo, "www.microsoft.com"))
 	default:
 		if strings.HasPrefix(mode, config.ModeAuto) {
 			info("auto checks its modes every 5 minutes and measures them every 3 hours (about 100 MB a day);")
@@ -277,7 +309,7 @@ func statusKey(p relay.PortStatus) string { return fmt.Sprintf("%d/%s", p.Listen
 
 // showPorts waits a moment for the service to open the ports, then says how
 // each one is doing.
-func showPorts(fs []config.Forward) {
+func showPorts(r *config.Relay, fs []config.Forward) {
 	want := map[string]bool{}
 	for _, f := range fs {
 		want[f.Key()] = true
@@ -309,7 +341,11 @@ func showPorts(fs []config.Forward) {
 		}
 		switch {
 		case p.Open:
-			okf("%s is open → %s %s", statusKey(p), p.Target, dim("("+p.Mode+" mode)"))
+			via := ""
+			if p.Server != "" && r.Multi() {
+				via = " via " + p.Server
+			}
+			okf("%s is open → %s %s", statusKey(p), p.Target, dim("("+p.Mode+" mode"+via+")"))
 		case p.Err != "":
 			warnf("%s is not open yet: %s", statusKey(p), p.Err)
 		default:
@@ -341,25 +377,39 @@ func cmdList(path string) error {
 		}
 	}
 	fmt.Println()
-	fmt.Println(portTable(cfg.Relay.Ports, live))
+	fmt.Println(portTable(cfg.Relay, live))
 	return nil
 }
 
-func portTable(fs []config.Forward, live map[string]relay.PortStatus) string {
+func portTable(r *config.Relay, live map[string]relay.PortStatus) string {
+	fs := r.Ports
 	var b strings.Builder
 	mw := 8
 	for _, f := range fs {
 		mw = max(mw, len(f.ModeOf()))
 	}
-	fmt.Fprintf(&b, "   %s\n", dim(fmt.Sprintf("%-10s %-22s %-*s %-10s %7s %7s %11s %11s", "PORT", "TARGET", mw, "MODE", "STATE", "OPEN", "TOTAL", "UP", "DOWN")))
+	sw := 0 // the server column, only when there are several
+	if r.Multi() {
+		sw = 7
+		for _, n := range r.Names() {
+			sw = max(sw, len(n)+1)
+		}
+	}
+	col := func(s string) string {
+		if sw == 0 {
+			return ""
+		}
+		return fmt.Sprintf("%-*s ", sw, s)
+	}
+	fmt.Fprintf(&b, "   %s\n", dim(fmt.Sprintf("%-10s %-22s %s%-*s %-10s %7s %7s %11s %11s", "PORT", "TARGET", col("SERVER"), mw, "MODE", "STATE", "OPEN", "TOTAL", "UP", "DOWN")))
 	for _, f := range fs {
 		p, ok := live[f.Key()]
 		state := dim("stopped")
 		switch {
-		case ok && p.Open:
-			state = green("open")
 		case ok && p.Err != "":
 			state = red("blocked")
+		case ok && p.Open:
+			state = green("open")
 		case ok:
 			state = yellow("opening")
 		}
@@ -367,7 +417,7 @@ func portTable(fs []config.Forward, live map[string]relay.PortStatus) string {
 		if f.UDP() {
 			name += "/udp"
 		}
-		fmt.Fprintf(&b, "   %-10s %-22s %-*s %s %7d %7d %11s %11s\n", name, f.Target, mw, f.ModeOf(), state+strings.Repeat(" ", max(0, 10-visible(state))), p.Active, p.Total, human(p.Up), human(p.Down))
+		fmt.Fprintf(&b, "   %-10s %-22s %s%-*s %s %7d %7d %11s %11s\n", name, f.Target, col(r.ServerOf(f)), mw, f.ModeOf(), state+strings.Repeat(" ", max(0, 10-visible(state))), p.Active, p.Total, human(p.Up), human(p.Down))
 		if ok && p.Err != "" {
 			fmt.Fprintf(&b, "   %s\n", yellow("        ↳ "+p.Err))
 		}

@@ -28,11 +28,15 @@ func cmdReverse(path string, a []string) error {
 	if err != nil {
 		return err
 	}
-	r := cfg.Relay
+	rel := cfg.Relay
 	o := parseOpts(a)
+	r, err := serverFlag(rel, o)
+	if err != nil {
+		return err
+	}
 	if len(o.pos) > 0 && o.pos[0] == "off" {
 		if r.Reverse == nil {
-			info("reverse mode is not set up")
+			info("reverse mode is not set up%s", forWhich(rel, r))
 			return nil
 		}
 		_, p, _ := net.SplitHostPort(r.Reverse.Listen)
@@ -67,8 +71,14 @@ func cmdReverse(path string, a []string) error {
 		_, p, _ := net.SplitHostPort(r.Reverse.Listen)
 		port, _ = strconv.Atoi(p)
 	} else {
-		for _, c := range []int{8444, 2444, 9444, 4443, 10444} {
-			if portFree(c) {
+		taken := map[int]bool{}
+		for _, other := range rel.Servers() {
+			if other.Reverse != nil {
+				taken[config.PortOf(other.Reverse.Listen)] = true
+			}
+		}
+		for _, c := range []int{8444, 2444, 9444, 4443, 10444, 8445, 2445, 9445} {
+			if portFree(c) && !taken[c] {
 				port = c
 				break
 			}
@@ -77,9 +87,14 @@ func cmdReverse(path string, a []string) error {
 	if !portFree(port) && !ours(port) {
 		return fmt.Errorf("port %d is in use here - choose another with `pol reverse --port N`", port)
 	}
-	for _, f := range r.Ports {
+	for _, f := range rel.Ports {
 		if f.Listen == port && !f.UDP() {
 			return fmt.Errorf("port %d is one of your forwarded ports - choose another with `pol reverse --port N`", port)
+		}
+	}
+	for _, other := range rel.Servers() {
+		if other != r && other.Reverse != nil && config.PortOf(other.Reverse.Listen) == port {
+			return fmt.Errorf("port %d is %s's reverse port - choose another with `pol reverse --port N%s`", port, other.NameOf(), serverArg(rel, r))
 		}
 	}
 	rv.Listen = ":" + strconv.Itoa(port)
@@ -114,14 +129,21 @@ func cmdReverse(path string, a []string) error {
 	if err := apply(); err != nil {
 		return err
 	}
-	okf("reverse mode listening on %s", rv.Listen)
+	okf("reverse mode listening on %s%s", rv.Listen, forWhich(rel, r))
 	tok := token.LinkToken{Addr: net.JoinHostPort(rv.PublicIP, strconv.Itoa(port)), Fingerprint: certs.Fingerprint(cert), Secret: r.Secret, SNI: r.SNI}
 	fmt.Println()
-	fmt.Println("   " + bold("On the abroad server, run this one line:"))
+	where := "the abroad server"
+	if rel.Multi() {
+		where = r.NameOf() + " (" + hostOf(r.Server) + ")"
+	}
+	fmt.Println("   " + bold("On "+where+", run this one line:"))
 	fmt.Println()
 	fmt.Println("pol link " + tok.String())
 	fmt.Println()
 	fmt.Println("   " + dim("Then switch ports to it with `pol mode <port> reverse`. If this server's provider has a"))
+	if rel.Multi() {
+		defer fmt.Println("   " + dim("Only ports going through "+r.NameOf()+" use this; each server has its own reverse port."))
+	}
 	fmt.Println("   " + dim("firewall in its panel, open TCP "+strconv.Itoa(port)+" there."))
 	fmt.Println()
 	return nil
@@ -244,13 +266,17 @@ func cmdCDN(path string, a []string) error {
 	if err != nil {
 		return err
 	}
-	r := cfg.Relay
 	o := parseOpts(a)
+	r, err := serverFlag(cfg.Relay, o)
+	if err != nil {
+		return err
+	}
+	for_ := forWhich(cfg.Relay, r)
 	if len(o.pos) == 0 {
 		if r.CDN == nil {
-			info("ws mode goes straight to the server. To send it through Cloudflare: pol cdn <your domain>")
+			info("ws mode goes straight to the server%s. To send it through Cloudflare: pol cdn <your domain>%s", for_, serverArg(cfg.Relay, r))
 		} else {
-			info("ws mode goes through %s", bold(r.CDN.Host))
+			info("ws mode goes through %s%s", bold(r.CDN.Host), for_)
 		}
 		return nil
 	}
@@ -259,7 +285,7 @@ func cmdCDN(path string, a []string) error {
 		if err := cfg.Save(); err != nil {
 			return err
 		}
-		okf("ws and xhttp go straight to the server again")
+		okf("ws and xhttp go straight to the server again%s", for_)
 		return apply()
 	}
 	_, sp, _ := net.SplitHostPort(r.Server)
@@ -276,7 +302,7 @@ func cmdCDN(path string, a []string) error {
 	if err := apply(); err != nil {
 		return err
 	}
-	okf("ws and xhttp now go through %s", bold(c.Host))
+	okf("ws and xhttp now go through %s%s", bold(c.Host), for_)
 	lines := []string{
 		bold("In Cloudflare:"),
 		"1. DNS: an A record " + c.Host + " → the server's IP, proxied (orange cloud)",

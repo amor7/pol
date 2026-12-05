@@ -197,6 +197,30 @@ pol via pol1_<main server's token> [--mode tls]
 
 Give the relay the **middle server's** token. Nothing else changes: ports, x-ui and client configs stay as they are.
 
+## Several servers abroad
+
+One relay can tunnel to several servers abroad; each port goes through the one you choose:
+
+```
+            ┌══ 2088, 2096 ══► server "main" (Germany) ──► x-ui
+Iran relay ═┤
+            └══ 2089       ══► server "nl" (Netherlands) ──► x-ui
+```
+
+Set pol up on the second server as usual (`pol setup server`), take its token, and on the relay:
+
+```bash
+pol server add nl pol1_<second server's token> --ports 2089
+```
+
+- `pol server` lists the servers, their state and their ports.
+- `pol add 2090 --server nl` forwards a port through nl; without `--server` ports go through the first server (`main` until you name it).
+- `pol server move 2088 nl` moves ports to another server; their users reconnect through it at once.
+- `pol server rename main de`, `pol server first nl`, `pol server del nl --move-to de`.
+- Each server keeps its own settings: `pol cdn`, `sni`, `reverse`, `dns` and `camo` take `--server nl`. `pol speedtest --server nl` measures one; `pol ping` tries them all.
+
+Running setup on a relay that is already set up, with another server's token, asks whether to **add** it beside the current one or replace it. The servers' tunnel ports may be the same or different. In the menu: **Servers abroad**.
+
 ## Commands
 
 Type **`pol`** on either server for a menu of everything, by number. Or use the commands directly.
@@ -210,12 +234,15 @@ On the **relay** (Iran):
 | `pol add 2080-2085` · `pol add 2088 8443` | a range; several at once |
 | `pol add 443/udp` · `pol add 2096 --both` | a UDP port; TCP and UDP together |
 | `pol add 2088 --mode split` | choose the mode (default `tls`) |
+| `pol add 2089 --server nl` | through another server abroad ([several servers](#several-servers-abroad)) |
+| `pol server` · `pol server add <name> <token>` | the servers abroad; tunnel to one more |
+| `pol server move 2088 nl` · `rename` · `first` · `del` | move ports; manage the servers |
 | `pol mode 2088 quic` | change the mode of forwarded ports, at once |
 | `pol del 2088` | stop forwarding (`2088/udp` for just UDP) |
 | `pol list` | forwarded ports with live connections and traffic |
 | `pol modes` | every mode, what it is for and what it costs |
 | `pol speedtest [MB] [--mode M]` | speed of every mode (or one), ranked, with traffic cost |
-| `pol ping` | round-trip time through the tunnel |
+| `pol ping [name]` | round-trip time through the tunnel, to each server |
 | `pol cdn <domain> [--ip A]` · `pol cdn off` | send ws and xhttp through a CDN |
 | `pol camo <site>` | the website camo borrows (same on both servers) |
 | `pol sni <domain>` · `pol sni default` | the server name the tunnel's TLS shows |
@@ -243,7 +270,7 @@ Everything lives in `/etc/pol/config.json` (root only). The commands edit it for
 - `server.no_quic`: stop listening for quic.
 - `extra_ports` (both): move the kcp, faketcp and hop ports (`kcp`, `faketcp`, `hop_from`, `hop_to`), the same on both servers.
 
-Several Iran servers can use the same token at once.
+Several Iran servers can use the same token at once, and one Iran server can use several servers' tokens (`relay.servers`, each with a `name`; a port's `server` names the one it goes through).
 
 ## Installing without GitHub
 

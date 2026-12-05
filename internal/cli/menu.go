@@ -93,7 +93,7 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 	}
 	if cfg.Role == config.RoleServer {
 		return append([]item{
-			{"Status", func() error { return cmdStatus(path) }},
+			{"Status", func() error { return cmdStatus(path, nil) }},
 			{"Show the token for the Iran server", func() error { return cmdToken(path, nil) }},
 			{"Make a new token (old relays stop working)", func() error { return cmdToken(path, []string{"--new"}) }},
 			{"Reverse mode: link a relay (paste its `pol reverse` token)", func() error {
@@ -140,11 +140,28 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 			}},
 		}, common...), "server · " + state
 	}
+	r := cfg.Relay
+	// on asks which server a setting is for, when there are several.
+	on := func(args []string) ([]string, bool) {
+		name, ok := askServer(r, "Which server?")
+		if !ok {
+			return nil, false
+		}
+		if name != "" {
+			args = append(args, "--server", name)
+		}
+		return args, true
+	}
+	servers := []item{{"Servers abroad: list, " + bold("add another") + ", move ports, rename, remove", func() error { return serversMenu(path) }}}
 	return append([]item{
-		{"Status", func() error { return cmdStatus(path) }},
+		{"Status", func() error { return cmdStatus(path, nil) }},
 		{"Add ports", func() error {
 			spec := ask("Ports to add (e.g. 2088, 2088:443, 2080-2085, or several with spaces):", "")
 			if strings.TrimSpace(spec) == "" {
+				return nil
+			}
+			server, ok := askServer(r, "Through which server?")
+			if !ok {
 				return nil
 			}
 			fmt.Println()
@@ -155,6 +172,9 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 				return nil
 			}
 			args := append(strings.Fields(spec), "--mode", mode)
+			if server != "" {
+				args = append(args, "--server", server)
+			}
 			switch proto {
 			case "2":
 				args = append(args, "--udp")
@@ -190,44 +210,78 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 			}
 			return cmdMode(path, append(strings.Fields(spec), mode))
 		}},
-		{"Speed test (every mode, ranked)", func() error { return cmdSpeed(path, nil) }},
-		{"Ping through the tunnel", func() error { return cmdPing(path) }},
-		{"All tunnel modes, what each is for and costs", cmdModes},
-		{"Reverse mode: set up (prints a line for the server)", func() error { return cmdReverse(path, nil) }},
-		{"Camo: the website whose TLS is borrowed", func() error {
-			site := ask("Website (empty keeps the current one):", "")
-			if strings.TrimSpace(site) == "" {
-				return cmdCamo(path, nil)
+		{"Speed test (every mode, ranked)", func() error {
+			args, ok := on(nil)
+			if !ok {
+				return nil
 			}
-			return cmdCamo(path, []string{site})
+			return cmdSpeed(path, args)
+		}},
+		{"Ping through the tunnel", func() error { return cmdPing(path, nil) }},
+		{"All tunnel modes, what each is for and costs", cmdModes},
+	}, append([]item{
+		{"Reverse mode: set up (prints a line for the server)", func() error {
+			args, ok := on(nil)
+			if !ok {
+				return nil
+			}
+			return cmdReverse(path, args)
+		}},
+		{"Camo: the website whose TLS is borrowed", func() error {
+			args, ok := on(nil)
+			if !ok {
+				return nil
+			}
+			site := ask("Website (empty keeps the current one):", "")
+			if strings.TrimSpace(site) != "" {
+				args = append(args, site)
+			}
+			return cmdCamo(path, args)
 		}},
 		{"SNI: the server name the tunnel's TLS shows", func() error {
-			d := ask("Domain (best one of yours pointing at the server; default = automatic; empty keeps it):", "")
-			if strings.TrimSpace(d) == "" {
-				return cmdSNI(path, nil)
+			args, ok := on(nil)
+			if !ok {
+				return nil
 			}
-			return cmdSNI(path, []string{d})
+			d := ask("Domain (best one of yours pointing at the server; default = automatic; empty keeps it):", "")
+			if strings.TrimSpace(d) != "" {
+				args = append(args, d)
+			}
+			return cmdSNI(path, args)
 		}},
 		{"DNS mode (emergency, slow): set up", func() error {
+			args, ok := on(nil)
+			if !ok {
+				return nil
+			}
 			d := ask("Domain whose NS points at the server (off to stop):", "")
 			if strings.TrimSpace(d) == "" {
 				return nil
 			}
 			res := ask("A resolver this server can reach:", "8.8.8.8")
-			return cmdDNS(path, []string{d, "--resolver", res})
+			return cmdDNS(path, append(args, d, "--resolver", res))
 		}},
 		{"CDN for ws and xhttp modes (Cloudflare)", func() error {
+			name, ok := askServer(r, "Which server?")
+			if !ok {
+				return nil
+			}
+			u := r.Lookup(name)
 			cur := ""
-			if cfg.Relay.CDN != nil {
-				cur = cfg.Relay.CDN.Host
+			if u.CDN != nil {
+				cur = u.CDN.Host
 			}
 			d := ask("Domain on Cloudflare pointing at the server (off to stop):", cur)
 			if strings.TrimSpace(d) == "" {
 				return nil
 			}
-			return cmdCDN(path, []string{d})
+			args := []string{d}
+			if name != "" {
+				args = append(args, "--server", name)
+			}
+			return cmdCDN(path, args)
 		}},
-	}, common...), "relay · " + state
+	}, append(servers, common...)...)...), "relay · " + state + serversHead(r)
 }
 
 func startStopLabel(state string) string {
@@ -245,4 +299,82 @@ func followLogs() error {
 	defer signal.Stop(c)
 	_ = cmdLogs([]string{"-f"})
 	return nil
+}
+
+// serversHead names the servers in the menu's head line when there are
+// several.
+func serversHead(r *config.Relay) string {
+	if !r.Multi() {
+		return ""
+	}
+	return dim(" · servers: " + strings.Join(r.Names(), ", "))
+}
+
+// serversMenu is the relay's servers abroad: one relay can tunnel to
+// several, each port through the one it names.
+func serversMenu(path string) error {
+	cfg, err := loadRelay(path)
+	if err != nil {
+		return err
+	}
+	r := cfg.Relay
+	if err := cmdServerList(path); err != nil {
+		return err
+	}
+	items := []item{{"Add another server abroad (paste its token)", func() error { return cmdServerAdd(path, nil) }}}
+	if r.Multi() {
+		items = append(items,
+			item{"Move ports to another server", func() error {
+				fmt.Println()
+				fmt.Println(portTable(r, nil))
+				fmt.Println()
+				spec := ask("Ports to move:", "")
+				if strings.TrimSpace(spec) == "" {
+					return nil
+				}
+				name, ok := askServer(r, "Move them to:")
+				if !ok {
+					return nil
+				}
+				return cmdServerMove(path, append(strings.Fields(spec), name))
+			}},
+			item{"Rename a server", func() error {
+				name, ok := askServer(r, "Which server?")
+				if !ok {
+					return nil
+				}
+				n := strings.TrimSpace(ask("New name:", ""))
+				if n == "" {
+					return nil
+				}
+				return cmdServerRename(path, []string{name, n})
+			}},
+			item{"Choose the first server (ports added without one go through it)", func() error {
+				name, ok := askServer(r, "Which server?")
+				if !ok {
+					return nil
+				}
+				return cmdServerFirst(path, []string{name})
+			}},
+			item{red("Remove a server"), func() error {
+				name, ok := askServer(r, "Which server to remove?")
+				if !ok {
+					return nil
+				}
+				return cmdServerDel(path, []string{name})
+			}},
+		)
+	}
+	fmt.Println()
+	for i, it := range items {
+		fmt.Printf("   %s %s\n", cyan(fmt.Sprintf("%2d)", i+1)), it.label)
+	}
+	fmt.Printf("   %s %s\n", cyan(" 0)"), "Back")
+	fmt.Println()
+	var n int
+	if _, err := fmt.Sscan(ask("Choose:", "0"), &n); err != nil || n < 1 || n > len(items) {
+		return nil
+	}
+	fmt.Println()
+	return items[n-1].run()
 }
