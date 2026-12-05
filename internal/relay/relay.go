@@ -58,14 +58,25 @@ func (m *Manager) SetDialers(d map[string]Dialer) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) dialer(mode string) (Dialer, error) {
+// dialer is the way out for a route: a mode, or mode@server (see
+// config.Forward.Route).
+func (m *Manager) dialer(route string) (Dialer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if d, ok := m.dialers[mode]; ok && d != nil {
+	if d, ok := m.dialers[route]; ok && d != nil {
 		return d, nil
+	}
+	mode, server := config.SplitRoute(route)
+	if server != "" {
+		if _, known := m.dialers[config.ModeDirect+"@"+server]; !known {
+			return nil, errors.New("there is no server named " + server + " - see `pol server`")
+		}
 	}
 	switch mode {
 	case config.ModeReverse:
+		if server != "" {
+			return nil, errors.New("reverse mode is not set up for " + server + " - run `pol reverse --server " + server + "`")
+		}
 		return nil, errors.New("reverse mode is not set up on this relay - run `pol reverse`")
 	}
 	return nil, errors.New(mode + " mode is not available")
@@ -88,17 +99,17 @@ func (m *Manager) Apply(fs []config.Forward) {
 	}
 	for k, f := range want {
 		if p, ok := m.ports[k]; ok {
-			if p.target.Load().(string) != f.Target || p.mode.Load().(string) != f.ModeOf() {
+			if p.target.Load().(string) != f.Target || p.mode.Load().(string) != f.Route() {
 				p.target.Store(f.Target)
-				p.mode.Store(f.ModeOf())
+				p.mode.Store(f.Route())
 				n := p.cut()
-				m.log.Info("port changed", "port", k, "target", f.Target, "mode", f.ModeOf(), "reconnected", n)
+				m.log.Info("port changed", "port", k, "target", f.Target, "mode", f.Route(), "reconnected", n)
 			}
 			continue
 		}
 		p := &port{m: m, n: f.Listen, udp: f.UDP(), quit: make(chan struct{}), conns: map[io.Closer]struct{}{}}
 		p.target.Store(f.Target)
-		p.mode.Store(f.ModeOf())
+		p.mode.Store(f.Route())
 		p.err.Store("")
 		m.ports[k] = p
 		go p.run()
@@ -115,7 +126,7 @@ type port struct {
 	n      int
 	udp    bool
 	target atomic.Value // string
-	mode   atomic.Value // string
+	mode   atomic.Value // string: the route, mode or mode@server
 	err    atomic.Value // string: why the port is not open, if it is not
 	open   atomic.Bool  // listening
 	quit   chan struct{}
@@ -485,6 +496,7 @@ type PortStatus struct {
 	Proto  string `json:"proto"`
 	Target string `json:"target"`
 	Mode   string `json:"mode"`
+	Server string `json:"server,omitempty"` // the server abroad it goes through, if not the first
 	Open   bool   `json:"open"`
 	Err    string `json:"err,omitempty"`
 	Active int64  `json:"active"`
@@ -501,8 +513,13 @@ func (m *Manager) Status() []PortStatus {
 		if p.udp {
 			proto = "udp"
 		}
+		mode, server := config.SplitRoute(p.mode.Load().(string))
+		perr := p.err.Load().(string)
+		if _, known := m.dialers[config.ModeDirect+"@"+server]; server != "" && !known && perr == "" {
+			perr = "there is no server named " + server + " - see `pol server`"
+		}
 		out = append(out, PortStatus{
-			Listen: p.n, Proto: proto, Target: p.target.Load().(string), Mode: p.mode.Load().(string), Open: p.open.Load(), Err: p.err.Load().(string),
+			Listen: p.n, Proto: proto, Target: p.target.Load().(string), Mode: mode, Server: server, Open: p.open.Load(), Err: perr,
 			Active: p.active.Load(), Total: p.total.Load(), Up: p.up.Load(), Down: p.down.Load(),
 		})
 	}

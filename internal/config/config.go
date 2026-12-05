@@ -68,14 +68,25 @@ type Link struct {
 	SNI         string `json:"sni,omitempty"`
 }
 
-// Relay is the end users connect to.
+// Relay is the end users connect to. It tunnels to one or more servers
+// abroad: the first one's settings sit at the top level, where versions
+// before 1.6 kept them, and the others are in More.
 type Relay struct {
-	Server      string    `json:"server"` // host:port of the tunnel
-	Fingerprint string    `json:"fingerprint"`
-	Secret      string    `json:"secret"`
-	SNI         string    `json:"sni"`
-	Conns       int       `json:"conns"` // parallel tunnel connections
-	Ports       []Forward `json:"ports"`
+	Upstream
+	Ports []Forward `json:"ports"`
+	// More are the other servers abroad (`pol server add`).
+	More []Upstream `json:"servers,omitempty"`
+}
+
+// Upstream is one server abroad and how the relay reaches it.
+type Upstream struct {
+	// Name tells the servers apart; the first one is "main" if unnamed.
+	Name        string `json:"name,omitempty"`
+	Server      string `json:"server"` // host:port of the tunnel
+	Fingerprint string `json:"fingerprint"`
+	Secret      string `json:"secret"`
+	SNI         string `json:"sni"`
+	Conns       int    `json:"conns"` // parallel tunnel connections
 	// SplitConns is how many connections the split mode spreads each user
 	// connection over (default 4).
 	SplitConns int `json:"split_conns,omitempty"`
@@ -92,6 +103,158 @@ type Relay struct {
 	// Ports moves the extra ports the UDP and raw modes use; they follow
 	// the server's tunnel port unless set.
 	Extra ExtraPorts `json:"extra_ports,omitempty"`
+}
+
+// MainName is the first server's name when it was not given one.
+const MainName = "main"
+
+// NameOf is the server's name, "main" for an unnamed first server.
+func (u *Upstream) NameOf() string {
+	if u.Name == "" {
+		return MainName
+	}
+	return u.Name
+}
+
+// Servers is every server abroad, the first one first.
+func (r *Relay) Servers() []*Upstream {
+	out := []*Upstream{&r.Upstream}
+	for i := range r.More {
+		out = append(out, &r.More[i])
+	}
+	return out
+}
+
+// Multi reports whether the relay tunnels to more than one server.
+func (r *Relay) Multi() bool { return len(r.More) > 0 }
+
+// Lookup finds a server by name; "" is the first one.
+func (r *Relay) Lookup(name string) *Upstream {
+	if name == "" {
+		return &r.Upstream
+	}
+	for _, u := range r.Servers() {
+		if strings.EqualFold(u.NameOf(), name) {
+			return u
+		}
+	}
+	return nil
+}
+
+// Names is every server's name, in order.
+func (r *Relay) Names() []string {
+	var out []string
+	for _, u := range r.Servers() {
+		out = append(out, u.NameOf())
+	}
+	return out
+}
+
+// ServerOf is the name of the server a port goes through.
+func (r *Relay) ServerOf(f Forward) string {
+	if f.Server == "" {
+		return r.NameOf()
+	}
+	if u := r.Lookup(f.Server); u != nil {
+		return u.NameOf()
+	}
+	return f.Server
+}
+
+// PortsOf is the ports that go through the named server.
+func (r *Relay) PortsOf(name string) []Forward {
+	var out []Forward
+	for _, f := range r.Ports {
+		if strings.EqualFold(r.ServerOf(f), name) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// Pin writes every port's server name out, so servers can be reordered,
+// renamed or removed without ports changing server; Tidy undoes it.
+func (r *Relay) Pin() {
+	for i := range r.Ports {
+		r.Ports[i].Server = r.ServerOf(r.Ports[i])
+	}
+}
+
+// Tidy leaves the server out of ports that go through the first one, as
+// versions before 1.6 had them.
+func (r *Relay) Tidy() {
+	for i := range r.Ports {
+		if strings.EqualFold(r.Ports[i].Server, r.NameOf()) {
+			r.Ports[i].Server = ""
+		}
+	}
+}
+
+// Remove takes a server out; the next one becomes first if it was first.
+// Pin first: ports naming no server would move to the new first one.
+func (r *Relay) Remove(name string) error {
+	if !r.Multi() {
+		return errors.New("the relay needs at least one server")
+	}
+	if strings.EqualFold(r.NameOf(), name) {
+		r.Upstream, r.More = r.More[0], r.More[1:]
+	} else {
+		i := -1
+		for j := range r.More {
+			if strings.EqualFold(r.More[j].NameOf(), name) {
+				i = j
+			}
+		}
+		if i < 0 {
+			return fmt.Errorf("there is no server named %q", name)
+		}
+		r.More = append(r.More[:i], r.More[i+1:]...)
+	}
+	if len(r.More) == 0 {
+		r.More = nil
+	}
+	return nil
+}
+
+// MakeFirst moves a server to the front. Pin first.
+func (r *Relay) MakeFirst(name string) {
+	for i := range r.More {
+		if strings.EqualFold(r.More[i].NameOf(), name) {
+			old := r.Upstream
+			old.Name = old.NameOf()
+			rest := append([]Upstream{old}, r.More[:i]...)
+			rest = append(rest, r.More[i+1:]...)
+			r.Upstream, r.More = r.More[i], rest
+			return
+		}
+	}
+}
+
+// CheckName says what is wrong with a new server name, if anything.
+func (r *Relay) CheckName(name string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
+	if r.Lookup(name) != nil {
+		return fmt.Errorf("there is already a server named %q", name)
+	}
+	return nil
+}
+
+// ValidName says what is wrong with a server name's spelling, if anything.
+func ValidName(name string) error {
+	if name == "" {
+		return errors.New("give the server a name, like de or germany")
+	}
+	if len(name) > 20 {
+		return errors.New("keep the name to 20 letters at most")
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return fmt.Errorf("%q: use small English letters, digits, - and _ only", name)
+		}
+	}
+	return nil
 }
 
 // DNS is the relay's side of dns mode.
@@ -152,6 +315,24 @@ type Forward struct {
 	Target string `json:"target"` // host:port as the server sees it
 	Mode   string `json:"mode,omitempty"`
 	Proto  string `json:"proto,omitempty"` // "udp", or empty for TCP
+	// Server is the name of the server abroad the port goes through;
+	// empty is the first one.
+	Server string `json:"server,omitempty"`
+}
+
+// Route is what the relay looks the port's way out up by: its mode, and
+// the server when it is not the first.
+func (f Forward) Route() string {
+	if f.Server == "" {
+		return f.ModeOf()
+	}
+	return f.ModeOf() + "@" + f.Server
+}
+
+// SplitRoute undoes Route.
+func SplitRoute(route string) (mode, server string) {
+	mode, server, _ = strings.Cut(route, "@")
+	return mode, server
 }
 
 // UDP reports whether the forward carries UDP.
@@ -190,8 +371,10 @@ func Load(path string) (*Config, error) {
 		if c.Relay == nil {
 			return nil, fmt.Errorf("%s: relay section missing", path)
 		}
-		if c.Relay.Conns <= 0 {
-			c.Relay.Conns = 2
+		for _, u := range c.Relay.Servers() {
+			if u.Conns <= 0 {
+				u.Conns = 2
+			}
 		}
 	default:
 		return nil, fmt.Errorf("%s: unknown role %q", path, c.Role)

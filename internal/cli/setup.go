@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -11,12 +10,10 @@ import (
 	"net"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/amor7/pol/internal/certs"
 	"github.com/amor7/pol/internal/config"
 	"github.com/amor7/pol/internal/token"
-	"github.com/amor7/pol/internal/tunnel"
 )
 
 const installCmd = "bash <(curl -fsSL https://raw.githubusercontent.com/amor7/pol/main/install.sh)"
@@ -189,6 +186,8 @@ func setupServer(path string, old *config.Config, o opts) error {
 	fmt.Println(installCmd + " relay " + tok.String() + " --ports 2088")
 	fmt.Println()
 	fmt.Println("   " + dim("Change --ports to the ports you want (2088,8443 or 2080-2085), or leave it out and use `pol add` later."))
+	fmt.Println("   " + dim("If the Iran server already runs pol for another server, add this one beside it instead:"))
+	fmt.Println("   " + dim("pol server add <name> "+tok.String()))
 	fmt.Println()
 	return nil
 }
@@ -208,10 +207,59 @@ func setupRelay(path string, old *config.Config, o opts) error {
 		return err
 	}
 
-	r := &config.Relay{Server: tok.Server, Fingerprint: tok.Fingerprint, Secret: tok.Secret, SNI: tok.SNI, Conns: 2}
+	name := strings.ToLower(o.flags["name"])
+	r := &config.Relay{Upstream: config.Upstream{Name: name, Server: tok.Server, Fingerprint: tok.Fingerprint, Secret: tok.Secret, SNI: tok.SNI, Conns: 2}}
 	if old != nil && old.Relay != nil {
-		r.Ports = old.Relay.Ports // a new token keeps the ports
-		r.Conns = old.Relay.Conns
+		or := old.Relay
+		// A token for a server this relay already has (not the first)
+		// renews that one; a token for a new server can be added beside
+		// the ones there are instead of replacing the first.
+		for i := range or.More {
+			if or.More[i].Server == tok.Server {
+				return renewServer(old, i, tok)
+			}
+		}
+		_, replace := o.flags["replace"]
+		if or.Server != tok.Server && !replace && isTerminal() {
+			fmt.Println()
+			info("this relay already tunnels to %s (%s).", bold(strings.Join(or.Names(), ", ")), or.Server)
+			fmt.Println("   1) " + bold("Add") + " this server too - keep both, choose per port which one to use")
+			fmt.Println("   2) " + bold("Replace") + " " + or.NameOf() + " with it - its ports move to the new server")
+			switch ask("Choose 1 or 2:", "1") {
+			case "1":
+				args := []string{raw}
+				if name != "" {
+					args = append(args, name)
+				}
+				for _, k := range []string{"ports", "mode"} {
+					if v := o.flags[k]; v != "" {
+						args = append(args, "--"+k, v)
+					}
+				}
+				return cmdServerAdd(path, args)
+			case "2":
+			default:
+				return errors.New("choose 1 or 2")
+			}
+		}
+		r.Ports = or.Ports // a new token keeps the ports
+		r.Conns = or.Conns
+		r.More = or.More // and the other servers
+		if name == "" {
+			r.Name = or.Name
+		}
+	}
+	if name != "" {
+		if err := config.ValidName(name); err != nil {
+			return err
+		}
+	}
+	if name != "" {
+		for _, u := range r.More {
+			if u.NameOf() == name {
+				return fmt.Errorf("there is already a server named %q", name)
+			}
+		}
 	}
 	if v := o.flags["conns"]; v != "" {
 		n, err := strconv.Atoi(v)
@@ -246,20 +294,10 @@ func setupRelay(path string, old *config.Config, o opts) error {
 		}
 	}
 
-	info("checking the tunnel to %s ...", tok.Server)
-	c := tunnel.NewClient(tok.Server, tok.Fingerprint, tok.Secret, tok.SNI, 1, quietLog())
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	d, err := c.Ping(ctx)
-	cancel()
-	c.Close()
-	if err != nil {
-		warnf("could not reach the server: %v", err)
-		warnf("check that TCP %s is open on the server and in its provider's firewall", portOf(tok.Server))
+	if err := checkTunnel(tok); err != nil {
 		if interactive && !confirm("Save the setup anyway?", true) {
 			return nil
 		}
-	} else {
-		okf("tunnel works - %s round trip", d.Round(time.Millisecond))
 	}
 
 	cfg := config.New(path)
@@ -279,19 +317,42 @@ func setupRelay(path string, old *config.Config, o opts) error {
 	}
 	openForwards(r.Ports)
 
-	lines := []string{"server   " + cyan(tok.Server), ""}
+	lines := []string{"server   " + cyan(tok.Server)}
+	if r.Multi() {
+		lines = append(lines, "servers  "+strings.Join(r.Names(), ", ")+dim("  (`pol server` lists them)"))
+	}
+	lines = append(lines, "")
 	if len(r.Ports) == 0 {
 		lines = append(lines, "No ports yet. Add one:  "+bold("pol add 2088"))
 	} else {
 		lines = append(lines, bold("Forwarded ports"))
 		for _, f := range r.Ports {
-			lines = append(lines, fmt.Sprintf("  %-10s → %s  %s", f.Key(), f.Target, dim(f.ModeOf()+" mode")))
+			via := ""
+			if r.Multi() {
+				via = " via " + r.ServerOf(f)
+			}
+			lines = append(lines, fmt.Sprintf("  %-10s → %s  %s", f.Key(), f.Target, dim(f.ModeOf()+" mode"+via)))
 		}
 		lines = append(lines, "", dim("Point your clients at this server's IP with the same ports."))
 	}
+	lines = append(lines, dim("Another server abroad?  pol server add <name> <its token>"))
 	lines = append(lines, dim("Type `pol` any time for the menu."))
 	box("Relay is ready", lines)
 	return nil
+}
+
+// renewServer swaps in a new token for one of the relay's other servers.
+func renewServer(cfg *config.Config, i int, tok token.Token) error {
+	u := &cfg.Relay.More[i]
+	if err := checkTunnel(tok); err != nil && !confirm("Save the new token anyway?", true) {
+		return nil
+	}
+	u.Fingerprint, u.Secret, u.SNI = tok.Fingerprint, tok.Secret, tok.SNI
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	okf("new token saved for %s", bold(u.NameOf()))
+	return apply()
 }
 
 func portOf(hostport string) string {

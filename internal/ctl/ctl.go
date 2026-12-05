@@ -39,13 +39,23 @@ type Status struct {
 	Listening []string `json:"listening,omitempty"`
 
 	// relay
-	Target string              `json:"target,omitempty"` // the server it tunnels to
-	Modes  []tunnel.ModeStatus `json:"modes,omitempty"`
+	Target string              `json:"target,omitempty"` // the first server it tunnels to
+	Modes  []tunnel.ModeStatus `json:"modes,omitempty"`  // the first server's modes
 	Ports  []relay.PortStatus  `json:"ports,omitempty"`
+	// Servers is every server abroad the relay tunnels to, the first first.
+	Servers []ServerStatus `json:"servers,omitempty"`
 }
 
-// SpeedFunc measures one mode: bits per second down and up.
-type SpeedFunc func(mode string, mb, streams int) (down, up float64, err error)
+// ServerStatus is one server abroad as the relay sees it.
+type ServerStatus struct {
+	Name   string              `json:"name"`
+	Target string              `json:"target"`
+	Modes  []tunnel.ModeStatus `json:"modes"`
+}
+
+// SpeedFunc measures one mode to one server ("" is the first): bits per
+// second down and up.
+type SpeedFunc func(server, mode string, mb, streams int) (down, up float64, err error)
 
 // SpeedResult is one mode's speed test.
 type SpeedResult struct {
@@ -86,7 +96,7 @@ func Serve(ctx context.Context, status func() Status, reload func() error, speed
 		mode := r.URL.Query().Get("mode")
 		mb, _ := strconv.Atoi(r.URL.Query().Get("mb"))
 		streams, _ := strconv.Atoi(r.URL.Query().Get("streams"))
-		down, up, err := speed(mode, max(1, min(mb, 200)), max(1, min(streams, 16)))
+		down, up, err := speed(r.URL.Query().Get("server"), mode, max(1, min(mb, 200)), max(1, min(streams, 16)))
 		res := SpeedResult{Mode: mode, Down: down, Up: up}
 		if err != nil {
 			res.Err = err.Error()
@@ -147,9 +157,10 @@ func Reload() (bool, error) {
 	return true, nil
 }
 
-// Speed has the running service measure one mode.
-func Speed(mode string, mb, streams int) (*SpeedResult, error) {
-	q := url.Values{"mode": {mode}, "mb": {strconv.Itoa(mb)}, "streams": {strconv.Itoa(streams)}}
+// Speed has the running service measure one mode to one server ("" is the
+// first).
+func Speed(server, mode string, mb, streams int) (*SpeedResult, error) {
+	q := url.Values{"server": {server}, "mode": {mode}, "mb": {strconv.Itoa(mb)}, "streams": {strconv.Itoa(streams)}}
 	resp, err := client(5*time.Minute).Post("http://pol/speed?"+q.Encode(), "", nil)
 	if err != nil {
 		return nil, fmt.Errorf("the pol service is not running (start it with `pol start`)")

@@ -88,12 +88,20 @@ func cmdCamo(path string, a []string) error {
 	if err != nil {
 		return err
 	}
+	o := parseOpts(a)
+	a = o.pos
+	var u *config.Upstream
+	if cfg.Relay != nil {
+		if u, err = serverFlag(cfg.Relay, o); err != nil {
+			return err
+		}
+	}
 	cur := tunnel.DefaultCamo
 	if cfg.Server != nil && cfg.Server.Camo != "" {
 		cur = cfg.Server.Camo
 	}
-	if cfg.Relay != nil && cfg.Relay.Camo != "" {
-		cur = cfg.Relay.Camo
+	if u != nil && u.Camo != "" {
+		cur = u.Camo
 	}
 	if len(a) == 0 {
 		info("camo borrows the TLS of %s", bold(cur))
@@ -110,7 +118,7 @@ func cmdCamo(path string, a []string) error {
 	if cfg.Server != nil {
 		cfg.Server.Camo = site
 	} else {
-		cfg.Relay.Camo = site
+		u.Camo = site
 	}
 	if err := cfg.Save(); err != nil {
 		return err
@@ -146,9 +154,14 @@ func cmdSNI(path string, a []string) error {
 		info("the relay chooses the name its connections show: run `pol sni` there")
 		return nil
 	}
-	r := cfg.Relay
+	o := parseOpts(a)
+	a = o.pos
+	r, err := serverFlag(cfg.Relay, o)
+	if err != nil {
+		return err
+	}
 	if len(a) == 0 {
-		info("the tunnel's TLS shows the name %s", bold(tunnel.PickSNI(r.SNI, r.Secret, r.Camo)))
+		info("the tunnel's TLS%s shows the name %s", forWhich(cfg.Relay, r), bold(tunnel.PickSNI(r.SNI, r.Secret, r.Camo)))
 		info("change it with `pol sni <domain>`: best a domain of yours whose DNS points at the server abroad")
 		info("`pol sni default` goes back to a large site chosen for this relay")
 		return nil
@@ -171,7 +184,7 @@ func cmdSNI(path string, a []string) error {
 	if err := cfg.Save(); err != nil {
 		return err
 	}
-	okf("the tunnel's TLS now shows %s", bold(tunnel.PickSNI(r.SNI, r.Secret, r.Camo)))
+	okf("the tunnel's TLS%s now shows %s", forWhich(cfg.Relay, r), bold(tunnel.PickSNI(r.SNI, r.Secret, r.Camo)))
 	return apply()
 }
 
@@ -196,6 +209,14 @@ func cmdDNS(path string, a []string) error {
 		switch {
 		case cfg.Server != nil && cfg.Server.DNSDomain != "":
 			info("answering dns mode for %s on UDP 53", bold(cfg.Server.DNSDomain))
+		case cfg.Relay != nil && cfg.Relay.Multi():
+			for _, u := range cfg.Relay.Servers() {
+				if u.DNS != nil {
+					info("%s - dns mode: %s through %s", u.NameOf(), bold(u.DNS.Domain), u.DNS.Resolver)
+				} else {
+					info("%s - dns mode not set up (`pol dns <domain> --server %s`)", u.NameOf(), u.NameOf())
+				}
+			}
 		case cfg.Relay != nil && cfg.Relay.DNS != nil:
 			info("dns mode: %s through %s", bold(cfg.Relay.DNS.Domain), cfg.Relay.DNS.Resolver)
 		default:
@@ -243,7 +264,10 @@ func cmdDNS(path string, a []string) error {
 		})
 		return nil
 	}
-	r := cfg.Relay
+	r, err := serverFlag(cfg.Relay, o)
+	if err != nil {
+		return err
+	}
 	if off {
 		r.DNS = nil
 	} else {
@@ -271,7 +295,7 @@ func cmdDNS(path string, a []string) error {
 		okf("dns mode is off")
 		return nil
 	}
-	okf("dns mode: %s through %s", bold(domain), r.DNS.Resolver)
+	okf("dns mode%s: %s through %s", forWhich(cfg.Relay, r), bold(domain), r.DNS.Resolver)
 	info("check it with `pol speedtest --mode dns`, then `pol mode <port> dns` if you need it")
 	return nil
 }

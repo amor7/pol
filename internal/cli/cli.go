@@ -22,11 +22,22 @@ Usage: pol <command> [arguments]
 Setting up
   setup                     interactive setup (asks whether this is the server or the relay)
   setup server [--port N]   set up the abroad server (where your services run)
-  setup relay <token> [--ports 2088,8443] [--mode M]
+  setup relay <token> [--ports 2088,8443] [--mode M] [--name N]
                             set up the relay in Iran with the token the server printed
 
+Servers abroad (on the relay) - one relay can tunnel to several
+  server                    the servers, their state and their ports (also: servers)
+  server add <name> <token> [--ports P] [--mode M]
+                            tunnel to one more server, e.g. pol server add de pol1_...
+  server move <port>... <name>
+                            send ports through another server (at once)
+  server rename <old> <new> rename a server (the first is "main" until named)
+  server first <name>       ports added without --server go through this one
+  server del <name> [--move-to <other>]
+                            stop using a server (its ports move or go)
+
 Ports (on the relay)
-  add <port>... [--mode M] [--udp|--both]
+  add <port>... [--mode M] [--udp|--both] [--server N]
                             forward ports:  2088   2088:443   2080-2085   443/udp   2088:10.0.0.5:443
   del <port>...             stop forwarding (2088 = TCP and UDP, 2088/udp = only UDP)
   mode <port>... <M>        change the tunnel mode of forwarded ports (at once)
@@ -42,7 +53,7 @@ Tunnel modes (M), chosen per port - "pol modes" explains each
   special   reverse  dns  direct
   auto:a,b  auto, choosing only among the modes named
 
-Mode setup
+Mode setup - on a relay with several servers, the relay's ones take --server N
   cdn <domain> | off        relay: send ws and xhttp through Cloudflare under this domain
   camo [site]               both: the website camo borrows (default www.microsoft.com)
   sni [domain] | default    relay: the server name the tunnel's TLS shows (a domain of yours is best)
@@ -53,9 +64,10 @@ Mode setup
   via <token> | off         server: be a middle hop, passing everything on to that server
 
 Everyday
-  status                    every mode's state, the ports and their traffic
-  speedtest [MB] [--mode M] speed of each mode, both ways, ranked (relay)
-  ping                      round-trip time through the tunnel (relay)
+  status [--all]            every mode's state, the ports and their traffic
+  speedtest [MB] [--mode M] [--server N]
+                            speed of each mode, both ways, ranked (relay)
+  ping [server]             round-trip time through the tunnel, to each server (relay)
   token [--new]             print the join token; --new replaces the secret (server)
   logs [-f] [-e]            service logs (-f follow, -e warnings and errors only)
   restart | start | stop    control the service
@@ -120,9 +132,11 @@ func Main(args []string) int {
 	case "list", "ls", "ports":
 		err = cmdList(*cfgPath)
 	case "status":
-		err = cmdStatus(*cfgPath)
+		err = cmdStatus(*cfgPath, a)
 	case "ping":
-		err = cmdPing(*cfgPath)
+		err = cmdPing(*cfgPath, a)
+	case "server", "servers":
+		err = cmdServer(*cfgPath, a)
 	case "speedtest", "speed":
 		err = cmdSpeed(*cfgPath, a)
 	case "token":
