@@ -60,11 +60,17 @@ func cmdAdd(path string, a []string) error {
 	}
 	o := parseOpts(a)
 	if len(o.pos) == 0 {
-		return errors.New("usage: pol add <port>... [--mode M] [--udp|--both] [--server N]   e.g. pol add 2088   pol add 2088:443   pol add 2089 --server de")
+		return errors.New("usage: pol add <port>... [--mode M] [--udp|--both] [--server N] [--limit 50]   e.g. pol add 2088   pol add 2088:443   pol add 2089 --server de")
 	}
 	mode, err := modeFlag(o)
 	if err != nil {
 		return err
+	}
+	var limit int64 = -1 // -1: not given
+	if v, given := o.flags["limit"]; given {
+		if limit, err = config.ParseRate(v); err != nil {
+			return err
+		}
 	}
 	cfg, err := loadRelay(path)
 	if err != nil {
@@ -99,6 +105,9 @@ func cmdAdd(path string, a []string) error {
 			if server != "" {
 				r.Ports[i].Server = server
 			}
+			if limit >= 0 {
+				r.Ports[i].Limit = limit
+			}
 			r.Ports[i].Target = f.Target
 			r.Tidy()
 			if r.Ports[i] == old {
@@ -110,6 +119,7 @@ func cmdAdd(path string, a []string) error {
 		}
 		f.Mode = mode
 		f.Server = server
+		f.Limit = max(limit, 0)
 		if f.Mode == "" {
 			f.Mode = config.DefaultMode
 		}
@@ -345,6 +355,9 @@ func showPorts(r *config.Relay, fs []config.Forward) {
 			if p.Server != "" && r.Multi() {
 				via = " via " + p.Server
 			}
+			if p.Limit > 0 {
+				via += ", at most " + config.FormatRate(p.Limit)
+			}
 			okf("%s is open → %s %s", statusKey(p), p.Target, dim("("+p.Mode+" mode"+via+")"))
 		case p.Err != "":
 			warnf("%s is not open yet: %s", statusKey(p), p.Err)
@@ -388,6 +401,18 @@ func portTable(r *config.Relay, live map[string]relay.PortStatus) string {
 	for _, f := range fs {
 		mw = max(mw, len(f.ModeOf()))
 	}
+	lw := 0 // the limit column, only when a port has one
+	for _, f := range fs {
+		if f.Limit > 0 {
+			lw = max(lw, len(config.FormatRate(f.Limit))+1)
+		}
+	}
+	lim := func(s string) string {
+		if lw == 0 {
+			return ""
+		}
+		return fmt.Sprintf("%-*s ", lw, s)
+	}
 	sw := 0 // the server column, only when there are several
 	if r.Multi() {
 		sw = 7
@@ -401,7 +426,7 @@ func portTable(r *config.Relay, live map[string]relay.PortStatus) string {
 		}
 		return fmt.Sprintf("%-*s ", sw, s)
 	}
-	fmt.Fprintf(&b, "   %s\n", dim(fmt.Sprintf("%-10s %-22s %s%-*s %-10s %7s %7s %11s %11s", "PORT", "TARGET", col("SERVER"), mw, "MODE", "STATE", "OPEN", "TOTAL", "UP", "DOWN")))
+	fmt.Fprintf(&b, "   %s\n", dim(fmt.Sprintf("%-10s %-22s %s%-*s %s%-10s %7s %7s %11s %11s", "PORT", "TARGET", col("SERVER"), mw, "MODE", lim("LIMIT"), "STATE", "OPEN", "TOTAL", "UP", "DOWN")))
 	for _, f := range fs {
 		p, ok := live[f.Key()]
 		state := dim("stopped")
@@ -417,10 +442,100 @@ func portTable(r *config.Relay, live map[string]relay.PortStatus) string {
 		if f.UDP() {
 			name += "/udp"
 		}
-		fmt.Fprintf(&b, "   %-10s %-22s %s%-*s %s %7d %7d %11s %11s\n", name, f.Target, col(r.ServerOf(f)), mw, f.ModeOf(), state+strings.Repeat(" ", max(0, 10-visible(state))), p.Active, p.Total, human(p.Up), human(p.Down))
+		fmt.Fprintf(&b, "   %-10s %-22s %s%-*s %s%s %7d %7d %11s %11s\n", name, f.Target, col(r.ServerOf(f)), mw, f.ModeOf(), lim(limitText(f.Limit)), state+strings.Repeat(" ", max(0, 10-visible(state))), p.Active, p.Total, human(p.Up), human(p.Down))
 		if ok && p.Err != "" {
 			fmt.Fprintf(&b, "   %s\n", yellow("        ↳ "+p.Err))
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// ---------------------------------------------------------------- limit
+
+// cmdLimit caps ports' speed: pol limit 2088 443/udp 50 | pol limit 2088 off
+// | pol limit (lists the caps).
+func cmdLimit(path string, a []string) error {
+	cfg, err := loadRelay(path)
+	if err != nil {
+		return err
+	}
+	r := cfg.Relay
+	if len(a) == 0 {
+		fmt.Println()
+		n := 0
+		for _, f := range r.Ports {
+			if f.Limit > 0 {
+				info("%-10s %s each way", f.Key(), bold(config.FormatRate(f.Limit)))
+				n++
+			}
+		}
+		if n == 0 {
+			info("no port has a speed limit. Set one: %s", bold("pol limit 2088 50"))
+		}
+		info("a limit is shared by all the port's users, download and upload each; `pol limit <port> off` removes it")
+		return nil
+	}
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	if len(a) < 2 {
+		return errors.New("usage: pol limit <port>... <speed|off>   e.g. pol limit 2088 50  (Mbit/s; also 500k, 1g, 10MB)")
+	}
+	bps, err := config.ParseRate(a[len(a)-1])
+	if err != nil {
+		return err
+	}
+	var changed []string
+	for _, arg := range a[:len(a)-1] {
+		fs, err := config.ParseForwards([]string{arg})
+		if err != nil {
+			return err
+		}
+		only := strings.HasSuffix(arg, "/udp") || strings.HasSuffix(arg, "/tcp")
+		for _, f := range fs {
+			found := false
+			for _, proto := range []string{"tcp", "udp"} {
+				if only && proto != f.ProtoName() {
+					continue
+				}
+				i, ok := r.Find(f.Listen, proto)
+				if !ok {
+					continue
+				}
+				found = true
+				if r.Ports[i].Limit == bps {
+					continue
+				}
+				r.Ports[i].Limit = bps
+				changed = append(changed, r.Ports[i].Key())
+			}
+			if !found {
+				warnf("%s is not forwarded", f.Key())
+			}
+		}
+	}
+	if len(changed) == 0 {
+		info("nothing to change")
+		return nil
+	}
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	if bps == 0 {
+		okf("%s: no speed limit now", strings.Join(changed, ", "))
+		return nil
+	}
+	okf("%s: at most %s down and %s up, shared by all users - at once, nobody was cut off",
+		strings.Join(changed, ", "), bold(config.FormatRate(bps)), bold(config.FormatRate(bps)))
+	return nil
+}
+
+func limitText(bps int64) string {
+	if bps <= 0 {
+		return "-"
+	}
+	return config.FormatRate(bps)
 }

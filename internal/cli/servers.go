@@ -85,8 +85,12 @@ func cmdServer(path string, a []string) error {
 		return cmdServerMove(path, a)
 	case "first", "default":
 		return cmdServerFirst(path, a)
+	case "ip", "address", "addr":
+		return cmdServerIP(path, a)
+	case "token":
+		return cmdServerToken(path, a)
 	}
-	return fmt.Errorf("unknown `pol server %s` - use list, add, del, rename, move or first (see `pol help`)", sub)
+	return fmt.Errorf("unknown `pol server %s` - use list, add, del, rename, move, first, ip or token (see `pol help`)", sub)
 }
 
 // ---------------------------------------------------------------- list
@@ -271,16 +275,24 @@ func cmdServerAdd(path string, a []string) error {
 	if len(added) > 0 {
 		showPorts(r, added)
 	}
-	box("Two-server relay", []string{
-		"Servers: " + strings.Join(r.Names(), ", "),
+	rows := [][2]string{
+		{"New ports through " + name + ":", "pol add 2089 --server " + name},
+		{"Move ports to " + name + ":", "pol server move 2088 " + name},
+		{"See every server:", "pol server"},
+	}
+	w := 0
+	for _, row := range rows {
+		w = max(w, len(row[0]))
+	}
+	lines := []string{"Servers: " + strings.Join(r.Names(), ", "), ""}
+	for _, row := range rows {
+		lines = append(lines, fmt.Sprintf("%-*s  %s", w, row[0], bold(row[1])))
+	}
+	box("Several servers abroad", append(lines,
 		"",
-		"New ports through " + name + ":       " + bold("pol add 2089 --server "+name),
-		"Move ports to " + name + ":           " + bold("pol server move 2088 "+name),
-		"See every server:           " + bold("pol server"),
-		"",
-		dim("Ports given no --server keep going through " + r.NameOf() + "."),
-		dim("Each server's mode settings (cdn, sni, reverse, dns) take --server " + name + "."),
-	})
+		dim("Ports given no --server keep going through "+r.NameOf()+"."),
+		dim("Each server's mode settings (cdn, sni, reverse, dns) take --server "+name+"."),
+	))
 	return nil
 }
 
@@ -558,4 +570,135 @@ func hostOf(hostport string) string {
 		return hostport
 	}
 	return h
+}
+
+// ---------------------------------------------------------------- ip
+
+// cmdServerIP points a server at a new address when its IP changed but the
+// machine did not: same certificate and secret, so no new token is needed.
+// pol server ip <name> <ip[:port]>, or pol server ip <ip[:port]> with one
+// server.
+func cmdServerIP(path string, a []string) error {
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	cfg, err := loadRelay(path)
+	if err != nil {
+		return err
+	}
+	r := cfg.Relay
+	var u *config.Upstream
+	var addr string
+	switch {
+	case len(a) == 2:
+		if u = r.Lookup(strings.ToLower(a[0])); u == nil {
+			return unknownServer(r, a[0])
+		}
+		addr = a[1]
+	case len(a) == 1 && !r.Multi():
+		u, addr = &r.Upstream, a[0]
+	default:
+		return errors.New("usage: pol server ip <name> <new ip>[:port]   e.g. pol server ip swd 5.6.7.8")
+	}
+	next, err := newAddress(u.Server, addr)
+	if err != nil {
+		return err
+	}
+	if next == u.Server {
+		info("%s is already at %s", u.NameOf(), next)
+		return nil
+	}
+	for _, o := range r.Servers() {
+		if o != u && o.Server == next {
+			return fmt.Errorf("%s is %s's address", next, o.NameOf())
+		}
+	}
+	tok := token.Token{Server: next, Fingerprint: u.Fingerprint, Secret: u.Secret, SNI: u.SNI}
+	if err := checkTunnel(tok); err != nil {
+		info("if the server itself was replaced (not only its IP), it has a new token: `pol server token %s <token>`", u.NameOf())
+		if !isTerminal() || !confirm("Save the new address anyway?", false) {
+			return errors.New("nothing changed")
+		}
+	}
+	old := u.Server
+	u.Server = next
+	if u.CDN != nil && u.CDN.Port == config.PortOf(old) {
+		u.CDN.Port = config.PortOf(next)
+	}
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	okf("%s now at %s (was %s) - its ports reconnected through the new address", bold(u.NameOf()), bold(next), old)
+	info("on that server, `pol ip %s` makes the token it prints show the new address too", hostOf(next))
+	return nil
+}
+
+// newAddress is addr with the old address's port when it names none.
+func newAddress(old, addr string) (string, error) {
+	addr = strings.TrimSpace(addr)
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		host, port = strings.Trim(addr, "[]"), portOf(old)
+	}
+	if host == "" || strings.ContainsAny(host, " /") {
+		return "", fmt.Errorf("%q is not an address - give an IP like 5.6.7.8 or 5.6.7.8:443", addr)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("%q: %q is not a port", addr, port)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// ---------------------------------------------------------------- token
+
+// cmdServerToken gives a server a new token (it was set up again, or
+// replaced by another machine) and keeps its name, ports and settings.
+func cmdServerToken(path string, a []string) error {
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	cfg, err := loadRelay(path)
+	if err != nil {
+		return err
+	}
+	r := cfg.Relay
+	var u *config.Upstream
+	var raw string
+	switch {
+	case len(a) == 2:
+		if u = r.Lookup(strings.ToLower(a[0])); u == nil {
+			return unknownServer(r, a[0])
+		}
+		raw = a[1]
+	case len(a) == 1 && !r.Multi():
+		u, raw = &r.Upstream, a[0]
+	default:
+		return errors.New("usage: pol server token <name> <token>   e.g. pol server token swd pol1_...")
+	}
+	tok, err := token.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	for _, o := range r.Servers() {
+		if o != u && o.Server == tok.Server {
+			return fmt.Errorf("that token is for %s (%s) - pick that name, or `pol server` to see them", o.NameOf(), tok.Server)
+		}
+	}
+	if err := checkTunnel(tok); err != nil {
+		if !isTerminal() || !confirm("Save the new token anyway?", false) {
+			return errors.New("nothing changed")
+		}
+	}
+	u.Server, u.Fingerprint, u.Secret, u.SNI = tok.Server, tok.Fingerprint, tok.Secret, tok.SNI
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	okf("%s has its new token (%s) - name, ports and settings kept", bold(u.NameOf()), tok.Server)
+	return nil
 }

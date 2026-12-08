@@ -318,6 +318,9 @@ type Forward struct {
 	// Server is the name of the server abroad the port goes through;
 	// empty is the first one.
 	Server string `json:"server,omitempty"`
+	// Limit caps the port's speed, in bits a second each way, shared by
+	// all its users; 0 is no cap.
+	Limit int64 `json:"limit,omitempty"`
 }
 
 // Route is what the relay looks the port's way out up by: its mode, and
