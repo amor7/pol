@@ -138,6 +138,10 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 				}
 				return cmdUnlink(path, []string{a})
 			}},
+			{"This server's IP changed: point the token at the new one", func() error {
+				ip := strings.TrimSpace(ask("New IP (auto = find it):", "auto"))
+				return cmdIP(path, []string{ip})
+			}},
 		}, common...), "server · " + state
 	}
 	r := cfg.Relay
@@ -152,7 +156,24 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 		}
 		return args, true
 	}
-	servers := []item{{"Servers abroad: list, " + bold("add another") + ", move ports, rename, remove", func() error { return serversMenu(path) }}}
+	servers := []item{
+		{"Servers abroad: list, " + bold("add another") + ", move ports, new IP, remove", func() error { return serversMenu(path) }},
+		{"Speed limit for ports", func() error {
+			if err := cmdList(path); err != nil {
+				return err
+			}
+			fmt.Println()
+			spec := ask("Ports to limit:", "")
+			if strings.TrimSpace(spec) == "" {
+				return nil
+			}
+			v := ask("Most speed, shared by the port's users (50 = 50 Mbit/s; 500k, 1g, 10MB; off = no limit):", "")
+			if strings.TrimSpace(v) == "" {
+				return nil
+			}
+			return cmdLimit(path, append(strings.Fields(spec), v))
+		}},
+	}
 	return append([]item{
 		{"Status", func() error { return cmdStatus(path, nil) }},
 		{"Add ports", func() error {
@@ -321,7 +342,31 @@ func serversMenu(path string) error {
 	if err := cmdServerList(path); err != nil {
 		return err
 	}
-	items := []item{{"Add another server abroad (paste its token)", func() error { return cmdServerAdd(path, nil) }}}
+	items := []item{
+		{"Add another server abroad (paste its token)", func() error { return cmdServerAdd(path, nil) }},
+		{"A server's IP changed (same machine): give the new IP", func() error {
+			name, ok := askServer(r, "Which server?")
+			if !ok {
+				return nil
+			}
+			ip := strings.TrimSpace(ask("New IP (or ip:port if the tunnel port changed too):", ""))
+			if ip == "" {
+				return nil
+			}
+			return cmdServerIP(path, []string{r.Lookup(name).NameOf(), ip})
+		}},
+		{"A server was set up again or replaced: give its new token", func() error {
+			name, ok := askServer(r, "Which server?")
+			if !ok {
+				return nil
+			}
+			t := strings.TrimSpace(ask("Its new token (pol1_...):", ""))
+			if t == "" {
+				return nil
+			}
+			return cmdServerToken(path, []string{r.Lookup(name).NameOf(), t})
+		}},
+	}
 	if r.Multi() {
 		items = append(items,
 			item{"Move ports to another server", func() error {

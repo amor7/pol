@@ -35,12 +35,19 @@ Servers abroad (on the relay) - one relay can tunnel to several
   server first <name>       ports added without --server go through this one
   server del <name> [--move-to <other>]
                             stop using a server (its ports move or go)
+  server ip <name> <ip[:port]>
+                            the server's IP changed (same machine): no new token needed
+  server token <name> <token>
+                            the server was set up again or replaced: keep its name and ports
 
 Ports (on the relay)
-  add <port>... [--mode M] [--udp|--both] [--server N]
+  add <port>... [--mode M] [--udp|--both] [--server N] [--limit S]
                             forward ports:  2088   2088:443   2080-2085   443/udp   2088:10.0.0.5:443
   del <port>...             stop forwarding (2088 = TCP and UDP, 2088/udp = only UDP)
   mode <port>... <M>        change the tunnel mode of forwarded ports (at once)
+  limit <port>... <speed|off>
+                            cap a port's speed, shared by its users: 50 (Mbit/s), 500k, 1g, 10MB
+  limit                     the ports' speed limits
   list                      the forwarded ports (also: ports, ls)
   modes                     every tunnel mode: what it is for and what it costs
 
@@ -69,6 +76,7 @@ Everyday
                             speed of each mode, both ways, ranked (relay)
   ping [server]             round-trip time through the tunnel, to each server (relay)
   token [--new]             print the join token; --new replaces the secret (server)
+  ip <new ip>               the server's IP changed: the token points at the new one (server)
   logs [-f] [-e]            service logs (-f follow, -e warnings and errors only)
   restart | start | stop    control the service
 
@@ -137,6 +145,10 @@ func Main(args []string) int {
 		err = cmdPing(*cfgPath, a)
 	case "server", "servers":
 		err = cmdServer(*cfgPath, a)
+	case "limit", "speedlimit":
+		err = cmdLimit(*cfgPath, a)
+	case "ip":
+		err = cmdIP(*cfgPath, a)
 	case "speedtest", "speed":
 		err = cmdSpeed(*cfgPath, a)
 	case "token":

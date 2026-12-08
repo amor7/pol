@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/amor7/pol/internal/certs"
@@ -317,4 +318,48 @@ func cmdCDN(path string, a []string) error {
 	lines = append(lines, "", dim("Then put ports on it: `pol mode <port> ws` (or xhttp). `pol speedtest --mode ws` checks it works."))
 	box("CDN for ws and xhttp", lines)
 	return nil
+}
+
+// ---------------------------------------------------------------- ip (server)
+
+// cmdIP sets the address the server's token points relays at, after its
+// IP changed: pol ip <new ip>. Relays already set up take the new address
+// with `pol server ip`.
+func cmdIP(path string, a []string) error {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return err
+	}
+	if cfg.Relay != nil {
+		return errors.New("on the relay, point a server at its new address with `pol server ip <name> <new ip>`")
+	}
+	s := cfg.Server
+	if len(a) == 0 {
+		info("the token points relays at %s", bold(s.PublicIP))
+		info("if this server's IP changed: pol ip <new ip>")
+		return nil
+	}
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	ip := strings.TrimSpace(a[0])
+	if ip == "auto" {
+		echo, iface := publicIPv4()
+		ip = echo
+		if ip == "" {
+			ip = iface
+		}
+	}
+	if net.ParseIP(ip) == nil {
+		return fmt.Errorf("%q is not an IP address", a[0])
+	}
+	old := s.PublicIP
+	s.PublicIP = ip
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	okf("the token now points at %s (was %s)", bold(ip), old)
+	info("on the Iran server: pol server ip <this server's name> %s", ip)
+	info("(relays keep working once they have the new address; the secret did not change)")
+	return cmdToken(path, nil)
 }

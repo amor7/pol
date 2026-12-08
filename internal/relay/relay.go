@@ -99,6 +99,10 @@ func (m *Manager) Apply(fs []config.Forward) {
 	}
 	for k, f := range want {
 		if p, ok := m.ports[k]; ok {
+			if p.lim.Load().bps != f.Limit {
+				p.lim.Store(newLimits(f.Limit))
+				m.log.Info("port speed limit", "port", k, "bps", f.Limit)
+			}
 			if p.target.Load().(string) != f.Target || p.mode.Load().(string) != f.Route() {
 				p.target.Store(f.Target)
 				p.mode.Store(f.Route())
@@ -110,6 +114,7 @@ func (m *Manager) Apply(fs []config.Forward) {
 		p := &port{m: m, n: f.Listen, udp: f.UDP(), quit: make(chan struct{}), conns: map[io.Closer]struct{}{}}
 		p.target.Store(f.Target)
 		p.mode.Store(f.Route())
+		p.lim.Store(newLimits(f.Limit))
 		p.err.Store("")
 		m.ports[k] = p
 		go p.run()
@@ -127,6 +132,7 @@ type port struct {
 	udp    bool
 	target atomic.Value // string
 	mode   atomic.Value // string: the route, mode or mode@server
+	lim    atomic.Pointer[limits]
 	err    atomic.Value // string: why the port is not open, if it is not
 	open   atomic.Bool  // listening
 	quit   chan struct{}
@@ -137,6 +143,18 @@ type port struct {
 	conns map[io.Closer]struct{}
 
 	active, total, up, down atomic.Int64
+}
+
+// limiter is the port's cap one way, nil when it has none.
+func (p *port) limiter(down bool) *Limiter {
+	l := p.lim.Load()
+	if l == nil {
+		return nil
+	}
+	if down {
+		return l.down
+	}
+	return l.up
 }
 
 func (p *port) key() string {
@@ -294,14 +312,14 @@ func (p *port) handle(c net.Conn) {
 	upDone := make(chan struct{})
 	downDone := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(counter{up, &p.up}, c)
+		_, _ = io.Copy(counter{up, &p.up, p, false}, c)
 		if cw, ok := up.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		close(upDone)
 	}()
 	go func() {
-		_, _ = io.Copy(counter{c, &p.down}, up)
+		_, _ = io.Copy(counter{c, &p.down, p, true}, up)
 		if cw, ok := c.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
@@ -415,6 +433,9 @@ func (p *port) serveUDP(pc net.PacketConn) {
 				sessions[key] = s
 				mu.Unlock()
 			}
+			if l := p.limiter(false); l != nil && !l.Allow(n) {
+				break // over the port's limit: dropped, as a slower link would
+			}
 			if s.send(buf[:n]) == nil {
 				p.up.Add(int64(n))
 				break
@@ -470,6 +491,9 @@ func (p *port) openSession(pc net.PacketConn, from net.Addr, gone func(*session)
 				return
 			}
 			s.last.Store(time.Now().Unix())
+			if l := p.limiter(true); l != nil && !l.Allow(n) {
+				continue
+			}
 			p.down.Add(int64(n))
 			if _, err := pc.WriteTo(buf[:n], from); err != nil {
 				return
@@ -479,12 +503,19 @@ func (p *port) openSession(pc net.PacketConn, from net.Addr, gone func(*session)
 	return s, nil
 }
 
+// counter counts what goes one way through a port, holding it to the
+// port's speed limit if it has one.
 type counter struct {
-	w io.Writer
-	n *atomic.Int64
+	w    io.Writer
+	n    *atomic.Int64
+	p    *port
+	down bool
 }
 
 func (c counter) Write(b []byte) (int, error) {
+	if l := c.p.limiter(c.down); l != nil {
+		l.Wait(len(b))
+	}
 	n, err := c.w.Write(b)
 	c.n.Add(int64(n))
 	return n, err
@@ -497,6 +528,7 @@ type PortStatus struct {
 	Target string `json:"target"`
 	Mode   string `json:"mode"`
 	Server string `json:"server,omitempty"` // the server abroad it goes through, if not the first
+	Limit  int64  `json:"limit,omitempty"`  // bits a second each way; 0 is none
 	Open   bool   `json:"open"`
 	Err    string `json:"err,omitempty"`
 	Active int64  `json:"active"`
@@ -519,7 +551,7 @@ func (m *Manager) Status() []PortStatus {
 			perr = "there is no server named " + server + " - see `pol server`"
 		}
 		out = append(out, PortStatus{
-			Listen: p.n, Proto: proto, Target: p.target.Load().(string), Mode: mode, Server: server, Open: p.open.Load(), Err: perr,
+			Listen: p.n, Proto: proto, Target: p.target.Load().(string), Mode: mode, Server: server, Limit: p.lim.Load().bps, Open: p.open.Load(), Err: perr,
 			Active: p.active.Load(), Total: p.total.Load(), Up: p.up.Load(), Down: p.down.Load(),
 		})
 	}

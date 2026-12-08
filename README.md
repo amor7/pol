@@ -237,6 +237,9 @@ On the **relay** (Iran):
 | `pol add 2089 --server nl` | through another server abroad ([several servers](#several-servers-abroad)) |
 | `pol server` · `pol server add <name> <token>` | the servers abroad; tunnel to one more |
 | `pol server move 2088 nl` · `rename` · `first` · `del` | move ports; manage the servers |
+| `pol server ip nl 5.6.7.8` | a server's IP changed (same machine): no new token needed |
+| `pol server token nl <token>` | a server was set up again or replaced: keep its name and ports |
+| `pol limit 2088 50` · `pol limit 2088 off` | cap a port's speed (Mbit/s; `500k`, `1g`, `10MB`), shared by its users |
 | `pol mode 2088 quic` | change the mode of forwarded ports, at once |
 | `pol del 2088` | stop forwarding (`2088/udp` for just UDP) |
 | `pol list` | forwarded ports with live connections and traffic |
@@ -254,6 +257,7 @@ On the **server** (abroad):
 | Command | What it does |
 |---|---|
 | `pol token` · `pol token --new` | print the join token; replace the secret |
+| `pol ip <new ip>` | the server's IP changed: the token points at the new one |
 | `pol link <token>` · `pol unlink <addr>` | reverse mode: keep connections to a relay / stop |
 | `pol via <token> [--mode M]` · `pol via off` | be a middle hop to another server |
 | `pol camo <site>` · `pol dns <domain>` | the server's side of camo and dns |
