@@ -20,9 +20,10 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: bash -n install.sh
-      # faketcp and icmp need raw sockets and iptables: only as root.
+      # faketcp and icmp need raw sockets and iptables: only as root. One
+      # package at a time, as they share the machine's firewall rules.
       - name: faketcp and icmp, as root
         if: always()
         run: |
-          sudo -E "$(command -v go)" test -count=1 -v -run '(TestForwardEcho|TestLargeDownloadAndHalfClose|TestLargeUploadIntact|TestUDP|TestSpeedThroughEveryMode|TestICMPRule)/(faketcp|icmp)' ./internal/ ./internal/tunnel/ || {
+          sudo -E "$(command -v go)" test -p 1 -count=1 -v -run '(TestForwardEcho|TestLargeDownloadAndHalfClose|TestLargeUploadIntact|TestUDP|TestSpeedThroughEveryMode|TestICMPRule)/(faketcp|icmp)' ./internal/ ./internal/tunnel/ || {
             echo "--- firewall, for diagnosis"; sudo iptables -S; sudo iptables -t raw -S; sudo nft list ruleset | head -80; exit 1; }
