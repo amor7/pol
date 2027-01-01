@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/amor7/pol/internal/best"
 	"github.com/amor7/pol/internal/relay"
 	"github.com/amor7/pol/internal/tunnel"
 )
@@ -65,9 +66,13 @@ type SpeedResult struct {
 	Err  string  `json:"err,omitempty"`
 }
 
-// Serve answers on the socket until ctx ends. speed may be nil (the server
-// has nothing to measure).
-func Serve(ctx context.Context, status func() Status, reload func() error, speed SpeedFunc) error {
+// BestFunc tests every mode to one server ("" is the first), reporting as
+// it goes.
+type BestFunc func(ctx context.Context, server string, progress func(best.Event)) (*best.Run, error)
+
+// Serve answers on the socket until ctx ends. speed and test may be nil
+// (the server has nothing to measure).
+func Serve(ctx context.Context, status func() Status, reload func() error, speed SpeedFunc, test BestFunc) error {
 	p := Path()
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
 	_ = os.Remove(p)
@@ -103,6 +108,25 @@ func Serve(ctx context.Context, status func() Status, reload func() error, speed
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(res)
+	})
+	// One JSON event a line while the test runs; the client going away
+	// stops it.
+	mux.HandleFunc("POST /best", func(w http.ResponseWriter, r *http.Request) {
+		if test == nil {
+			http.Error(w, "the test runs on the relay", http.StatusBadRequest)
+			return
+		}
+		enc := json.NewEncoder(w)
+		send := func(e best.Event) {
+			_ = enc.Encode(e)
+			_ = http.NewResponseController(w).Flush()
+		}
+		run, err := test(r.Context(), r.URL.Query().Get("server"), send)
+		end := best.Event{Stage: "done", Run: run}
+		if err != nil {
+			end.Err = err.Error()
+		}
+		send(end)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -155,6 +179,33 @@ func Reload() (bool, error) {
 		return true, fmt.Errorf("the service did not take the change: %s", b[:n])
 	}
 	return true, nil
+}
+
+// Best has the running service test every mode to one server.
+func Best(server string, progress func(best.Event)) (*best.Run, error) {
+	resp, err := client(30*time.Minute).Post("http://pol/best?"+url.Values{"server": {server}}.Encode(), "", nil)
+	if err != nil {
+		return nil, fmt.Errorf("the pol service is not running (start it with `pol start`)")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("the running service is an older version - `pol restart`, then try again")
+	}
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var e best.Event
+		if err := dec.Decode(&e); err != nil {
+			return nil, fmt.Errorf("the test was cut short: %w", err)
+		}
+		if e.Stage != "done" {
+			progress(e)
+			continue
+		}
+		if e.Err != "" {
+			return nil, fmt.Errorf("%s", e.Err)
+		}
+		return e.Run, nil
+	}
 }
 
 // Speed has the running service measure one mode to one server ("" is the

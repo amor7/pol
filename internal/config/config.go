@@ -76,6 +76,9 @@ type Relay struct {
 	Ports []Forward `json:"ports"`
 	// More are the other servers abroad (`pol server add`).
 	More []Upstream `json:"servers,omitempty"`
+	// BestEvery tests every mode to every server each this many hours and
+	// keeps the results (`pol best --every`); 0 is never.
+	BestEvery int `json:"best_every_hours,omitempty"`
 }
 
 // Upstream is one server abroad and how the relay reaches it.

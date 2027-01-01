@@ -302,3 +302,29 @@ func SpeedUp(ctx context.Context, d Dialer, mb int) (int64, error) {
 	err = binary.Read(c, binary.BigEndian, &got)
 	return got, err
 }
+
+// RTT times one round trip through d on a stream that is already open, so
+// modes with long handshakes compare fairly with those without. It asks
+// for an upload of one byte: the server answers as soon as that ends.
+func RTT(ctx context.Context, d Dialer) (time.Duration, error) {
+	c, err := d.Dial(speedUp)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	_ = c.SetReadDeadline(time.Now().Add(headerTimeout))
+	start := time.Now()
+	if _, err := c.Write([]byte{0}); err != nil {
+		return 0, err
+	}
+	if err := closeWrite(c); err != nil {
+		return 0, err
+	}
+	var got int64
+	if err := binary.Read(c, binary.BigEndian, &got); err != nil {
+		return 0, err
+	}
+	return time.Since(start), nil
+}

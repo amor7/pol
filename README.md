@@ -12,7 +12,7 @@
 ```
 
 - **One command to install**, one command per port (`pol add 2088`), or type `pol` for a menu.
-- **Fifteen modes, each a different kind of road**: when one is slow or blocked on your path, another usually is not. `pol speedtest` measures them on your own servers; `auto` keeps using the best one that works.
+- **Fifteen modes, each a different kind of road**: when one is slow or blocked on your path, another usually is not. `pol best` measures them on your own servers and says which suits what; `auto` keeps using the best one that works.
 - **TCP and UDP.** VLESS, VMess, Trojan, Reality, WebSocket, gRPC, SSH; with UDP ports also Hysteria2, TUIC, WireGuard, KCP.
 - **Changes apply at once.** Add, remove or switch a port's mode and its users reconnect through the new road within a second or two; other ports are not touched.
 - **Pinned and authenticated.** The relay trusts only your server's certificate and proves itself with a secret. Anyone else sees an ordinary nginx error page - or, with camo, the real website.
@@ -103,7 +103,7 @@ These hide the **pattern** of the traffic too. A user's own TLS handshake carrie
 
 ### Which one?
 
-1. Run `pol speedtest` on the relay. It measures every mode through your real path, four connections at a time as a phone would, ranks them and shows each one's traffic cost.
+1. Run `pol best` on the relay. It pings every mode through your real path, takes the speed of those that work, names the best for downloads, games and hiding, and offers to switch your ports. `pol best --every 6h` repeats it by itself and `pol best --history` compares the days: what is fast at noon may be blocked at night.
 2. Put the port on the winner (`pol mode 2088 mux`), or on `auto` to let pol keep choosing. For ordinary use (web, apps: many short connections) prefer **mux or obfs**: about as fast, and far cheaper per connection than tls or split. Keep **split** for big downloads.
 3. For games, try quic first; kcp, hop and faketcp give lower ping on bad paths, but cost much more traffic.
 4. Keep a ws or xhttp port through a CDN ready for the day the server's IP is blocked.
@@ -244,6 +244,8 @@ On the **relay** (Iran):
 | `pol del 2088` | stop forwarding (`2088/udp` for just UDP) |
 | `pol list` | forwarded ports with live connections and traffic |
 | `pol modes` | every mode, what it is for and what it costs |
+| `pol best [--server nl]` | test every mode (ping, speed), say which suits what, switch ports to it |
+| `pol best --every 6h` · `--every off` · `--history` | repeat the test by itself (it only measures); compare the last 14 days |
 | `pol speedtest [MB] [--mode M]` | speed of every mode (or one), ranked, with traffic cost |
 | `pol ping [name]` | round-trip time through the tunnel, to each server |
 | `pol cdn <domain> [--ip A]` · `pol cdn off` | send ws and xhttp through a CDN |

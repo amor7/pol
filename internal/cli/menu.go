@@ -231,13 +231,7 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 			}
 			return cmdMode(path, append(strings.Fields(spec), mode))
 		}},
-		{"Speed test (every mode, ranked)", func() error {
-			args, ok := on(nil)
-			if !ok {
-				return nil
-			}
-			return cmdSpeed(path, args)
-		}},
+		{bold("Find the best tunnel") + " (tests every mode: ping and speed)", func() error { return bestMenu(path) }},
 		{"Ping through the tunnel", func() error { return cmdPing(path, nil) }},
 		{"All tunnel modes, what each is for and costs", cmdModes},
 	}, append([]item{

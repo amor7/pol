@@ -72,6 +72,8 @@ Mode setup - on a relay with several servers, the relay's ones take --server N
 
 Everyday
   status [--all]            every mode's state, the ports and their traffic
+  best [--server N]         test every mode (ping, speed), say which suits what, and switch ports to it
+  best --every 6h | off     repeat the test by itself; best --history compares the results over days
   speedtest [MB] [--mode M] [--server N]
                             speed of each mode, both ways, ranked (relay)
   ping [server]             round-trip time through the tunnel, to each server (relay)
@@ -149,6 +151,8 @@ func Main(args []string) int {
 		err = cmdLimit(*cfgPath, a)
 	case "ip":
 		err = cmdIP(*cfgPath, a)
+	case "best", "test":
+		err = cmdBest(*cfgPath, a)
 	case "speedtest", "speed":
 		err = cmdSpeed(*cfgPath, a)
 	case "token":

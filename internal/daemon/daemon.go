@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/amor7/pol/internal/best"
 	"github.com/amor7/pol/internal/buildinfo"
 	"github.com/amor7/pol/internal/certs"
 	"github.com/amor7/pol/internal/config"
@@ -140,7 +141,7 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 			st := s.Stats()
 			ls := listening(sc, extra)
 			return ctl.Status{Role: config.RoleServer, Version: buildinfo.Version, Started: started, Listen: sc.Listen, Server: &st, Listening: ls}
-		}, reload, nil)
+		}, reload, nil, nil)
 		if err != nil {
 			log.Warn("control socket unavailable", "err", err)
 		}
@@ -674,6 +675,12 @@ func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		return speedTest(d, mb, streams)
 	}
 
+	t := &tester{file: best.File(cfg.Dir()), log: log, now: func() (*config.Relay, *fleet) {
+		mu.Lock()
+		defer mu.Unlock()
+		return r, fl
+	}}
+	go t.schedule(ctx)
 	go func() {
 		err := ctl.Serve(ctx, func() ctl.Status {
 			mu.Lock()
@@ -687,7 +694,7 @@ func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 				st.Modes = st.Servers[0].Modes
 			}
 			return st
-		}, reload, speed)
+		}, reload, speed, t.manual)
 		if err != nil {
 			log.Warn("control socket unavailable", "err", err)
 		}

@@ -245,6 +245,7 @@ func setupRelay(path string, old *config.Config, o opts) error {
 		r.Ports = or.Ports // a new token keeps the ports
 		r.Conns = or.Conns
 		r.More = or.More // and the other servers
+		r.BestEvery = or.BestEvery
 		if name == "" {
 			r.Name = or.Name
 		}
