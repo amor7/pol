@@ -54,11 +54,13 @@ Ports (on the relay)
 Tunnel modes (M), chosen per port - "pol modes" explains each
   fast      auto  tls (default)  split
   stealth   obfs  camo  mux  ssh
-  anti-filter  shield  shield-cdn   (padded: hide traffic patterns too)
+  anti-filter  shield  shield-cdn  (padded: hide traffic patterns)  frag (hides the site name)
   CDN       ws  xhttp
-  UDP       quic  kcp  hop  faketcp
-  special   reverse  dns  direct
+  UDP       quic  turbo (fixed speed, for lossy lines)  twin (two tunnels at once)
+            kcp  hop  faketcp
+  special   reverse  icmp (inside pings)  dns  direct
   auto:a,b  auto, choosing only among the modes named
+  twin:a,b  twin, over the two modes named
 
 Mode setup - on a relay with several servers, the relay's ones take --server N
   cdn <domain> | off        relay: send ws and xhttp through Cloudflare under this domain
@@ -67,6 +69,7 @@ Mode setup - on a relay with several servers, the relay's ones take --server N
   reverse [--port N] | off  relay: accept the server's reverse connections; prints the line for the server
   link <token>              server: keep reverse connections to the relay that printed this
   unlink <addr> | all       server: stop that
+  turbo <down> [up]         relay: the speed turbo mode keeps, in Mbit/s (what the line carries)
   dns <domain> | off        both: set up dns mode (server answers, relay asks through a resolver)
   via <token> | off         server: be a middle hop, passing everything on to that server
 
@@ -133,6 +136,8 @@ func Main(args []string) int {
 		err = cmdCamo(*cfgPath, a)
 	case "sni":
 		err = cmdSNI(*cfgPath, a)
+	case "turbo":
+		err = cmdTurbo(*cfgPath, a)
 	case "dns":
 		err = cmdDNS(*cfgPath, a)
 	case "via", "hop-to":

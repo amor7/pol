@@ -54,10 +54,19 @@ func PickSNI(sni, secret, camo string) string {
 // certificate with this fingerprint. alpn nil offers what Chrome offers
 // (h2, http/1.1); otherwise exactly alpn, as Chrome does for a WebSocket.
 func chromeDial(ctx context.Context, addr, sni, fingerprint string, alpn []string) (*utls.UConn, error) {
+	return chromeDialVia(ctx, addr, sni, fingerprint, alpn, nil)
+}
+
+// chromeDialVia is chromeDial with the TCP connection wrapped, if wrap is
+// set, before TLS starts on it.
+func chromeDialVia(ctx context.Context, addr, sni, fingerprint string, alpn []string, wrap func(net.Conn) net.Conn) (*utls.UConn, error) {
 	nd := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	raw, err := nd.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
+	}
+	if wrap != nil {
+		raw = wrap(raw)
 	}
 	want := strings.ToLower(fingerprint)
 	cfg := &utls.Config{

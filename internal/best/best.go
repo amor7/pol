@@ -233,7 +233,7 @@ type Picks struct {
 
 // heavy modes send about half as much again as the user's own traffic.
 func heavy(mode string) bool {
-	return mode == config.ModeKCP || mode == config.ModeHop || mode == config.ModeFakeTCP
+	return mode == config.ModeTwin || mode == config.ModeICMP || mode == config.ModeKCP || mode == config.ModeHop || mode == config.ModeFakeTCP
 }
 
 // Score is how good a mode is all round, against the best of each column:

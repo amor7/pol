@@ -3,7 +3,7 @@ module github.com/amor7/pol
 go 1.27
 
 require (
-	github.com/quic-go/quic-go v0.65.0
+	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
 	github.com/refraction-networking/utls v1.8.2
 	github.com/xtaci/kcp-go/v5 v5.7.5
 	github.com/xtaci/smux v1.5.59

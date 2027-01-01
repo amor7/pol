@@ -29,7 +29,7 @@ func TestScheduledBest(t *testing.T) {
 	fl := startFleet(ctx, r, dir, quiet)
 	defer fl.stop()
 	for _, tun := range fl.by {
-		for _, m := range []string{config.ModeQUIC, config.ModeKCP, config.ModeHop, config.ModeFakeTCP, config.ModeCamo, config.ModeWS, config.ModeXHTTP, config.ModeShieldCDN} {
+		for _, m := range []string{config.ModeQUIC, config.ModeTurbo, config.ModeTwin, config.ModeICMP, config.ModeKCP, config.ModeHop, config.ModeFakeTCP, config.ModeCamo, config.ModeWS, config.ModeXHTTP, config.ModeShieldCDN} {
 			delete(tun.modes, m)
 		}
 	}

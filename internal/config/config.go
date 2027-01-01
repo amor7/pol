@@ -103,6 +103,8 @@ type Upstream struct {
 	Camo string `json:"camo,omitempty"`
 	// DNS sets up dns mode.
 	DNS *DNS `json:"dns,omitempty"`
+	// Turbo is turbo mode's speed; nil for the defaults.
+	Turbo *Turbo `json:"turbo,omitempty"`
 	// Ports moves the extra ports the UDP and raw modes use; they follow
 	// the server's tunnel port unless set.
 	Extra ExtraPorts `json:"extra_ports,omitempty"`
@@ -297,6 +299,13 @@ func PortOf(hostport string) int {
 	}
 	n, _ := strconv.Atoi(p)
 	return n
+}
+
+// Turbo is the speed turbo mode sends at, whatever the line loses, shared
+// by all its users.
+type Turbo struct {
+	Down int `json:"down_mbit,omitempty"`
+	Up   int `json:"up_mbit,omitempty"`
 }
 
 // CDN is the domain a CDN serves the server under, for the ws mode.

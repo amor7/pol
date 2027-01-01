@@ -23,7 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/apernet/quic-go"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -70,6 +70,8 @@ type Server struct {
 	qln          *quic.Listener
 	conns        map[net.Conn]struct{}
 	splits       map[string]*splitPending
+	twins        map[string]*twinSession
+	twinConns    map[*twinConn]struct{}
 	links        map[string]*link
 	replay       replayCache
 	closers      []io.Closer
@@ -232,7 +234,12 @@ func (s *Server) Close() error {
 	s.mu.Lock()
 	ln, qln, conns, links, closers, xs := s.ln, s.qln, s.conns, s.links, s.closers, s.xhttp
 	s.conns, s.links, s.closers, s.xhttp = nil, nil, nil, nil
+	twins := s.twinConns
+	s.twinConns = nil
 	s.mu.Unlock()
+	for c := range twins {
+		c.fail(net.ErrClosed)
+	}
 	for _, x := range xs {
 		x.Close()
 	}

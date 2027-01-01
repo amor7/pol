@@ -342,6 +342,7 @@ func measurable(r *config.Upstream) []string {
 		case m == config.ModeReverse && r.Reverse == nil:
 		case m == config.ModeDNS && r.DNS == nil:
 		case m == config.ModeFakeTCP && tunnel.FakeTCPSupported() != nil:
+		case m == config.ModeICMP && tunnel.ICMPSupported() != nil:
 		default:
 			out = append(out, m)
 		}

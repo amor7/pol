@@ -187,6 +187,30 @@ func newRig(t *testing.T) *rig {
 		config.ModeReverse:   rev,
 		config.ModeDirect:    tunnel.Direct{Host: "127.0.0.1"},
 	}
+	frag := tunnel.NewFragClient(r.addr, r.fp, secret, "example.com", 1, quiet)
+	go frag.Watch(ctx)
+	r.dialers[config.ModeFrag] = frag
+	turbo := tunnel.NewTurboClient(r.addr, r.fp, secret, "example.com", 500, 500, quiet)
+	go turbo.Watch(ctx)
+	r.dialers[config.ModeTurbo] = turbo
+	r.dialers[config.ModeTwin] = &tunnel.Twin{Modes: config.TwinModes(config.ModeTwin), Log: quiet, Get: func(m string) tunnel.Dialer {
+		if d, ok := r.dialers[m]; ok {
+			return d
+		}
+		return nil
+	}}
+	// icmp needs raw sockets too.
+	if tunnel.ICMPSupported() == nil {
+		pc, err := tunnel.ListenICMP("127.0.0.1", secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { pc.Close() })
+		go s.ServeKCP(pc, tunnel.ProfileICMP)
+		ic := tunnel.NewICMPClient("127.0.0.1", secret, quiet)
+		go ic.Watch(ctx)
+		r.dialers[config.ModeICMP] = ic
+	}
 	// faketcp needs raw sockets: Linux, as root, with iptables.
 	if tunnel.FakeTCPSupported() == nil && os.Geteuid() == 0 {
 		fp := freePort(t)
@@ -220,6 +244,9 @@ func eachMode(t *testing.T, fn func(t *testing.T, mode string)) {
 		t.Run(m, func(t *testing.T) {
 			if m == config.ModeFakeTCP && !fakeTCPHere() {
 				t.Skip("faketcp needs Linux, root and iptables")
+			}
+			if m == config.ModeICMP && tunnel.ICMPSupported() != nil {
+				t.Skip("icmp needs Linux and root")
 			}
 			fn(t, m)
 		})

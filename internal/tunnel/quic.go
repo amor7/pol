@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/apernet/quic-go"
 
 	"github.com/amor7/pol/internal/certs"
 )
@@ -28,9 +28,9 @@ func quicConfig() *quic.Config {
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                20 * time.Second,
 		MaxIncomingStreams:             8192,
-		InitialStreamReceiveWindow:     1 << 20,
+		InitialStreamReceiveWindow:     4 << 20, // a lost packet holds reading up for a round trip or more
 		MaxStreamReceiveWindow:         16 << 20,
-		InitialConnectionReceiveWindow: 4 << 20,
+		InitialConnectionReceiveWindow: 16 << 20,
 		MaxConnectionReceiveWindow:     connWindow,
 	}
 }
@@ -107,6 +107,9 @@ func (q *quicStream) RemoteAddr() net.Addr { return q.conn.RemoteAddr() }
 // QUICClient is the quic mode's relay side: one connection, redialled when
 // it dies, with a stream per user connection.
 type QUICClient struct {
+	name    string // quic or turbo
+	down    int    // turbo's speeds, Mbit/s; 0 in quic mode
+	up      int
 	addr    string
 	tlsCfg  *tls.Config
 	secret  string
@@ -122,9 +125,18 @@ type QUICClient struct {
 func NewQUICClient(server, fingerprint, secret, sni string, log *slog.Logger) *QUICClient {
 	cfg := certs.Pinned(fingerprint, PickSNI(sni, secret, ""))
 	cfg.NextProtos = []string{"h3"} // like HTTP/3, not a name of pol's own
-	q := &QUICClient{addr: server, tlsCfg: cfg, secret: secret, log: log}
+	q := &QUICClient{name: "quic", addr: server, tlsCfg: cfg, secret: secret, log: log}
 	q.lastErr.Store("")
 	return q
+}
+
+func (q *QUICClient) config() *quic.Config {
+	c := quicConfig()
+	if q.down > 0 { // the server starts at full speed: so must the windows
+		c.InitialStreamReceiveWindow = c.MaxStreamReceiveWindow
+		c.InitialConnectionReceiveWindow = 4 * c.MaxStreamReceiveWindow
+	}
+	return c
 }
 
 func (q *QUICClient) get(ctx context.Context) (*quic.Conn, error) {
@@ -136,16 +148,23 @@ func (q *QUICClient) get(ctx context.Context) (*quic.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, headerTimeout)
 	defer cancel()
 	start := time.Now()
-	c, err := quic.DialAddr(ctx, q.addr, q.tlsCfg, quicConfig())
+	c, err := quic.DialAddr(ctx, q.addr, q.tlsCfg, q.config())
 	if err != nil {
 		err = fmt.Errorf("quic handshake with %s: %w", q.addr, err)
 		q.failed(err)
 		return nil, err
 	}
 	q.rtt.Store(int64(time.Since(start)))
+	if q.down > 0 {
+		if err := q.startTurbo(c); err != nil {
+			_ = c.CloseWithError(0, "")
+			q.failed(err)
+			return nil, err
+		}
+	}
 	q.conn = c
 	if !q.healthy.Swap(true) {
-		q.log.Info("quic mode up")
+		q.log.Info(q.name + " mode up")
 	}
 	q.lastErr.Store("")
 	return c, nil
@@ -153,7 +172,7 @@ func (q *QUICClient) get(ctx context.Context) (*quic.Conn, error) {
 
 func (q *QUICClient) failed(err error) {
 	if q.healthy.Swap(false) {
-		q.log.Warn("quic mode down", "err", err)
+		q.log.Warn(q.name+" mode down", "err", err)
 	}
 	q.lastErr.Store(err.Error())
 }
@@ -221,5 +240,5 @@ func (q *QUICClient) Watch(ctx context.Context) {
 }
 
 func (q *QUICClient) Status() ModeStatus {
-	return ModeStatus{Up: q.healthy.Load(), RTTms: float64(q.rtt.Load()) / 1e6, Open: q.open.Load(), Err: q.lastErr.Load().(string)}
+	return ModeStatus{Up: q.healthy.Load(), RTTms: float64(q.rtt.Load()) / 1e6, Open: q.open.Load(), Note: q.note(), Err: q.lastErr.Load().(string)}
 }

@@ -284,6 +284,12 @@ func modeHints(r *config.Relay, u *config.Upstream, mode string) {
 		}
 	case config.ModeQUIC:
 		info("quic uses UDP on the tunnel port - open it in the server provider's firewall if there is one")
+	case config.ModeTurbo:
+		t := turboOf(u)
+		info("turbo uses UDP on the tunnel port and sends at a set speed: %d down and %d up, Mbit/s, for all its users together", t.Down, t.Up)
+		info("set it to what your line really carries: `pol turbo <down> <up>%s`", arg)
+	case config.ModeICMP:
+		info("icmp is for when nothing but ping gets through; the server must answer pings")
 	case config.ModeKCP, config.ModeHop, config.ModeFakeTCP:
 		info("%s uses its own port(s) on the server - `pol status` there lists them; open them in its provider's firewall if it has one", mode)
 		if mode == config.ModeFakeTCP {
@@ -296,6 +302,10 @@ func modeHints(r *config.Relay, u *config.Upstream, mode string) {
 	case config.ModeCamo:
 		info("camo borrows the TLS of %s - `pol camo` changes it (on both servers)", orDefault(u.Camo, "www.microsoft.com"))
 	default:
+		if config.IsTwin(mode) {
+			info("twin sends everything over %s at once: twice the traffic, and the port survives one of them being cut", strings.Join(config.TwinModes(mode), " and "))
+			info("another pair: `pol mode <port> twin:obfs,kcp`")
+		}
 		if strings.HasPrefix(mode, config.ModeAuto) {
 			info("auto checks its modes every 5 minutes and measures them every 3 hours (about 100 MB a day);")
 			info("`pol status` shows which it is using")

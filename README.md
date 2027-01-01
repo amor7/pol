@@ -2,17 +2,17 @@
 
 **[فارسی](README.fa.md)**
 
-*pol* (پل, "bridge") forwards TCP and UDP ports from a server in Iran to a server abroad through an encrypted tunnel, with **fifteen tunnel modes** to choose from per port and an **auto** mode that chooses for you. Users connect to the Iran server; their connections arrive at your server abroad as if they had connected to it directly.
+*pol* (پل, "bridge") forwards TCP and UDP ports from a server in Iran to a server abroad through an encrypted tunnel, with **21 tunnel modes** to choose from per port and an **auto** mode that chooses for you. Users connect to the Iran server; their connections arrive at your server abroad as if they had connected to it directly.
 
 ```
               ┌──────────── Iran ────────────┐                     ┌────────── abroad ──────────┐
- users ──────►│ relay  :2088  :8443  :443/udp│═══ any of 15 modes ═►│ server ──► 127.0.0.1:2088  │
+ users ──────►│ relay  :2088  :8443  :443/udp│═══ any of 21 modes ═►│ server ──► 127.0.0.1:2088  │
               └──────────────────────────────┘                     │            127.0.0.1:443   │
                                                                    └────────────────────────────┘
 ```
 
 - **One command to install**, one command per port (`pol add 2088`), or type `pol` for a menu.
-- **Fifteen modes, each a different kind of road**: when one is slow or blocked on your path, another usually is not. `pol best` measures them on your own servers and says which suits what; `auto` keeps using the best one that works.
+- **Twenty-one modes, each a different kind of road**: when one is slow or blocked on your path, another usually is not. `pol best` measures them on your own servers and says which suits what; `auto` keeps using the best one that works.
 - **TCP and UDP.** VLESS, VMess, Trojan, Reality, WebSocket, gRPC, SSH; with UDP ports also Hysteria2, TUIC, WireGuard, KCP.
 - **Changes apply at once.** Add, remove or switch a port's mode and its users reconnect through the new road within a second or two; other ports are not touched.
 - **Pinned and authenticated.** The relay trusts only your server's certificate and proves itself with a secret. Anyone else sees an ordinary nginx error page - or, with camo, the real website.
@@ -75,6 +75,7 @@ These hide the **pattern** of the traffic too. A user's own TLS handshake carrie
 | Mode | How it travels | Good for | Traffic |
 |---|---|---|---|
 | **shield** | tls, with padded packets | **hardest to spot directly**; high-speed download | +1% · +4.5 kB per connection · shares tls's 14 MB/day idle |
+| **frag** | tls, its first message sent in pieces | filters that **cut by the site's name** (SNI) | +1% · +4.5 kB per connection · 15 MB/day idle |
 | **shield-cdn** | xhttp, with the same padding | the same, **through a CDN** when the server's IP is blocked | +1-2% · +0.7 kB per connection · shares xhttp's 2 MB/day idle |
 
 ### CDN
@@ -89,6 +90,8 @@ These hide the **pattern** of the traffic too. A user's own TLS handshake carrie
 | Mode | How it travels | Good for | Traffic |
 |---|---|---|---|
 | **quic** | streams of one QUIC connection | **lossy networks, low ping** | +3% · +0.7 kB per connection · 5 MB/day idle |
+| **turbo** | quic at a speed you set (`pol turbo`), not slowed down by lost packets | **a line that loses packets and has become slow** | +3%, plus what the line loses · +0.7 kB per connection · 5 MB/day idle |
+| **twin** | every connection over two tunnels at once, tls and quic (or `twin:obfs,kcp`) | games and calls; **connections that keep dropping**: one tunnel may be cut | **up to +105%** · both modes' connection and idle costs |
 | **kcp** | KCP over UDP, lost packets rebuilt from spare data (FEC) | **gaming / lowest ping** on lossy paths | **+45–75%** · +6 kB per connection · 8 MB/day idle |
 | **hop** | kcp, changing UDP port every 30 seconds | gaming where **one UDP port gets slowed down** after a while | **+45–75%** · ~+6 kB per connection · ~8 MB/day idle |
 | **faketcp** | kcp's packets dressed as TCP segments | gaming where **UDP as a whole is throttled** | **+40–70%** · ~+6 kB per connection · ~8 MB/day idle |
@@ -98,6 +101,7 @@ These hide the **pattern** of the traffic too. A user's own TLS handshake carrie
 | Mode | How it travels | Good for | Traffic |
 |---|---|---|---|
 | **reverse** | the server connects to the relay, not the other way round | when connections **from Iran out** are cut but ones coming in are not | +1% · +0.2 kB per connection · ~15 MB/day idle |
+| **icmp** | data inside pings | **emergency**: when only ping gets out. Linux on both ends | **+45–90%** · ~+6 kB per connection · ~8 MB/day idle |
 | **dns** | data inside DNS lookups, through any resolver | **emergency only**: when nothing but DNS gets out. Slow: tens to a few hundred kbit/s | **+130% down, +550% up** · ~15 MB/day idle |
 | **direct** | plain TCP/UDP straight to the port abroad, no pol in between | the fastest, nothing added; the service's own encryption is all there is | 0% |
 
@@ -105,9 +109,10 @@ These hide the **pattern** of the traffic too. A user's own TLS handshake carrie
 
 1. Run `pol best` on the relay. It pings every mode through your real path, takes the speed of those that work, names the best for downloads, games and hiding, and offers to switch your ports. `pol best --every 6h` repeats it by itself and `pol best --history` compares the days: what is fast at noon may be blocked at night.
 2. Put the port on the winner (`pol mode 2088 mux`), or on `auto` to let pol keep choosing. For ordinary use (web, apps: many short connections) prefer **mux or obfs**: about as fast, and far cheaper per connection than tls or split. Keep **split** for big downloads.
-3. For games, try quic first; kcp, hop and faketcp give lower ping on bad paths, but cost much more traffic.
-4. Keep a ws or xhttp port through a CDN ready for the day the server's IP is blocked.
-5. Worried the relay gets noticed (its foreign traffic cut, "Iran access")? Use **shield**, **camo** or **mux**; avoid heavy kcp/hop/faketcp (lots of UDP to one foreign IP stands out), and set a domain of your own with `pol sni` (below).
+3. The line loses many packets and everything is slow? Try **turbo**, with `pol turbo` set to what the line carries. Connections keep dropping? **twin**. Cut because of the site name? **frag**.
+4. For games, try quic first; kcp, hop and faketcp give lower ping on bad paths, but cost much more traffic.
+5. Keep a ws or xhttp port through a CDN ready for the day the server's IP is blocked.
+6. Worried the relay gets noticed (its foreign traffic cut, "Iran access")? Use **shield**, **camo** or **mux**; avoid heavy kcp/hop/faketcp (lots of UDP to one foreign IP stands out), and set a domain of your own with `pol sni` (below).
 
 ### What anyone watching sees
 
@@ -125,8 +130,8 @@ Everything except the extra UDP/raw modes uses the **one tunnel port** (say 8443
 
 | Port (tunnel port 8443) | Protocol | Modes |
 |---|---|---|
-| 8443 | TCP | tls, split, mux, obfs, camo, ws, xhttp, ssh |
-| 8443 | UDP | quic |
+| 8443 | TCP | tls, split, frag, shield, mux, obfs, camo, ws, xhttp, ssh |
+| 8443 | UDP | quic, turbo |
 | 8444 | UDP | kcp |
 | 8445 | TCP (raw) | faketcp |
 | 8453–8472 | UDP | hop |
@@ -250,6 +255,7 @@ On the **relay** (Iran):
 | `pol ping [name]` | round-trip time through the tunnel, to each server |
 | `pol cdn <domain> [--ip A]` · `pol cdn off` | send ws and xhttp through a CDN |
 | `pol camo <site>` | the website camo borrows (same on both servers) |
+| `pol turbo 100 50` | the speed turbo keeps, down and up, in Mbit/s |
 | `pol sni <domain>` · `pol sni default` | the server name the tunnel's TLS shows |
 | `pol reverse` · `pol reverse off` | set up / remove reverse mode |
 | `pol dns <domain> [--resolver A]` · `pol dns off` | set up dns mode |
@@ -300,6 +306,10 @@ Whatever the mode, a stream ends the same way on the server: the relay names the
 - **ssh**: a real SSH-2 handshake on the tunnel port, with the server's host key pinned through its certificate, and a channel per connection.
 - **quic**: QUIC (TLS 1.3 inside, ALPN `h3` like HTTP/3) on the tunnel port's number over UDP, a stream per connection.
 - **shield / shield-cdn**: tls or xhttp, the first line saying `POL1P`; the stream is then framed as 2 bytes of length, 2 of padding length, data and padding. The first 8 frames each way are padded to 300-1400 bytes; later ones get up to 256 bytes (small) or 64 (large); writes are cut at random lengths between 4 and 16 kB.
+- **turbo**: quic, with congestion control replaced by a fixed pace on both ends, raised by the share of packets lately lost (a quarter at most). The relay asks for its download speed on the first stream.
+- **twin**: numbered pieces of the connection on a stream of each of two modes; the receiver keeps the first copy of each and acknowledges what was used, so a slower road skips what came over the other, and a road that returns starts from what is missing.
+- **frag**: tls with the ClientHello cut into several TLS records, one cut inside the server name, each sent on its own.
+- **icmp**: kcp's session with its packets inside echo requests and replies, tagged by the secret. The kernel's own answers to them are dropped in iptables' raw table; ordinary pings are still answered.
 - **kcp / hop / faketcp / dns**: KCP (AES-encrypted, with FEC except dns) carrying an smux session, a stream per connection. The packets travel over plain UDP, over UDP that changes destination port every 30 seconds, as TCP segments on a raw socket (after a real handshake, with resets suppressed in iptables' raw table), or inside DNS queries and answers.
 - **reverse**: the server dials the relay's reverse port (the relay's certificate pinned), proves the secret, and leaves connections waiting for users.
 
@@ -308,12 +318,12 @@ UDP datagrams travel as length-prefixed frames on a stream per client, in any mo
 ## Building
 
 ```bash
-go test ./...                       # every mode end to end; faketcp needs root on Linux
+go test ./...                       # every mode end to end; faketcp and icmp need root on Linux
 POL_OVERHEAD=1 go test -run TestOverhead -v ./internal/   # the traffic figures above
 CGO_ENABLED=0 GOOS=linux go build -o pol .
 ```
 
-Dependencies outside Go's standard library: [quic-go](https://github.com/quic-go/quic-go) (quic), [utls](https://github.com/refraction-networking/utls) (camo's Chrome handshake), [kcp-go](https://github.com/xtaci/kcp-go) and [smux](https://github.com/xtaci/smux) (kcp, hop, faketcp, dns), [x/crypto/ssh](https://pkg.go.dev/golang.org/x/crypto/ssh) (ssh).
+Dependencies outside Go's standard library: [quic-go](https://github.com/apernet/quic-go) (quic, turbo; Hysteria's fork, which lets a program set its own sending speed), [utls](https://github.com/refraction-networking/utls) (camo's Chrome handshake), [kcp-go](https://github.com/xtaci/kcp-go) and [smux](https://github.com/xtaci/smux) (kcp, hop, faketcp, dns), [x/crypto/ssh](https://pkg.go.dev/golang.org/x/crypto/ssh) (ssh).
 
 ## License
 

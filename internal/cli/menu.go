@@ -173,6 +173,20 @@ func menuFor(path string, cfg *config.Config) ([]item, string) {
 			}
 			return cmdLimit(path, append(strings.Fields(spec), v))
 		}},
+		{"Turbo mode: its speed", func() error {
+			args, ok := on(nil)
+			if !ok {
+				return nil
+			}
+			if err := cmdTurbo(path, args); err != nil {
+				return err
+			}
+			v := strings.Fields(ask("Download and upload in Mbit/s, e.g. 100 50 (empty keeps it):", ""))
+			if len(v) == 0 {
+				return nil
+			}
+			return cmdTurbo(path, append(v, args...))
+		}},
 	}
 	return append([]item{
 		{"Status", func() error { return cmdStatus(path, nil) }},

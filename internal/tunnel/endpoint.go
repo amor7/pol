@@ -87,6 +87,9 @@ func (s *Server) endpoint(ctx context.Context, target string) (endpoint, byte) {
 	if target == targetPing {
 		return pingEP{}, statusOK
 	}
+	if rest, ok := strings.CutPrefix(target, twinPrefix); ok {
+		return s.joinTwin(ctx, rest)
+	}
 	if s.Next != nil {
 		// A middle hop passes everything on; the server behind it checks.
 		c, err := s.Next.Dial(target)

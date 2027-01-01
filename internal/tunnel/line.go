@@ -69,6 +69,12 @@ func (s *Server) serveLine(c net.Conn, ip string, wait time.Duration, onLine fun
 
 func (s *Server) serveTarget(c net.Conn, ip, target string, pad bool) {
 	defer c.Close()
+	if lc, ok := c.(*lineConn); ok {
+		if q, ok := lc.Conn.(*quicStream); ok && turboRate(q.conn, target) {
+			_, _ = c.Write([]byte{statusOK})
+			return
+		}
+	}
 	ep, st := s.endpoint(context.Background(), target)
 	if _, err := c.Write([]byte{st}); err != nil || ep == nil {
 		if ep != nil {

@@ -61,6 +61,15 @@ func TestOverhead(t *testing.T) {
 		"kcp":        tunnel.NewKCPClient(k.LocalAddr().String(), secret, quiet),
 		"dns":        tunnel.NewDNSClient(d.LocalAddr().String(), "t.test", secret, quiet),
 	}
+	modes["frag"] = tunnel.NewFragClient(addr, fp, secret, "example.com", 0, quiet)
+	modes["turbo"] = tunnel.NewTurboClient(addr, fp, secret, "example.com", 100, 100, quiet)
+	modes["twin"] = &tunnel.Twin{Modes: []string{"tls", "quic"}, Log: quiet, Get: func(m string) tunnel.Dialer { return modes[m] }}
+	if tunnel.ICMPSupported() == nil {
+		if pc, err := tunnel.ListenICMP("127.0.0.1", secret); err == nil {
+			go s.ServeKCP(countPC{pc, &in, &out}, tunnel.ProfileICMP)
+			modes["icmp"] = tunnel.NewICMPClient("127.0.0.1", secret, quiet)
+		}
+	}
 	var names []string
 	for n := range modes {
 		names = append(names, n)

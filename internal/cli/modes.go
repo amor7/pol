@@ -35,7 +35,7 @@ func printModes(numbered bool) []string {
 			if in.Mode == config.DefaultMode {
 				rec = green(" (default)")
 			}
-			fmt.Printf("   %s %-8s %s%s\n", num, bold(in.Mode), in.About, rec)
+			fmt.Printf("   %s %-10s %s%s\n", num, bold(in.Mode), in.About, rec)
 			fmt.Printf("       %-10s %s  %s\n", "", yellow(strings.Join(in.Tags, " · ")), dim("(traffic: "+in.Cost()+")"))
 			if in.Needs != "" {
 				fmt.Printf("       %-10s %s\n", "", dim("needs: "+in.Needs))
@@ -192,6 +192,70 @@ func loadAny(path string) (*config.Config, error) {
 	return config.Load(path)
 }
 
+// ---------------------------------------------------------------- turbo
+
+// turboOf is the speeds turbo mode uses to a server.
+func turboOf(u *config.Upstream) config.Turbo {
+	t := config.Turbo{Down: tunnel.TurboDown, Up: tunnel.TurboUp}
+	if u.Turbo != nil {
+		if u.Turbo.Down > 0 {
+			t.Down = u.Turbo.Down
+		}
+		if u.Turbo.Up > 0 {
+			t.Up = u.Turbo.Up
+		}
+	}
+	return t
+}
+
+// cmdTurbo sets the speed turbo mode sends at: pol turbo <down> [up]
+func cmdTurbo(path string, a []string) error {
+	cfg, err := loadRelay(path)
+	if err != nil {
+		return err
+	}
+	o := parseOpts(a)
+	u, err := serverFlag(cfg.Relay, o)
+	if err != nil {
+		return err
+	}
+	if len(o.pos) == 0 {
+		t := turboOf(u)
+		info("turbo%s sends at %s down and %s up, shared by all its users", forWhich(cfg.Relay, u), bold(fmt.Sprintf("%d Mbit/s", t.Down)), bold(fmt.Sprintf("%d Mbit/s", t.Up)))
+		info("change it with `pol turbo <down> <up>`, in Mbit/s: what the line really carries, not more")
+		return nil
+	}
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	if o.pos[0] == "default" {
+		u.Turbo = nil
+	} else {
+		t := turboOf(u)
+		for i, p := range []*int{&t.Down, &t.Up} {
+			if i >= len(o.pos) {
+				break
+			}
+			n, err := strconv.Atoi(o.pos[i])
+			if err != nil || n < 1 || n > tunnel.TurboMax {
+				return fmt.Errorf("give speeds in Mbit/s from 1 to %d, like `pol turbo 100 50`", tunnel.TurboMax)
+			}
+			*p = n
+		}
+		u.Turbo = &t
+	}
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	t := turboOf(u)
+	okf("turbo%s now sends at %d down and %d up, Mbit/s", forWhich(cfg.Relay, u), t.Down, t.Up)
+	info("more than the line carries makes it worse, not faster: try `pol speedtest --mode turbo%s`", serverArg(cfg.Relay, u))
+	return nil
+}
+
 // ---------------------------------------------------------------- dns
 
 // cmdDNS sets up dns mode. On the server: pol dns <domain>. On the relay:
@@ -343,9 +407,9 @@ func cmdVia(path string, a []string) error {
 	}
 	mode := o.flags["mode"]
 	switch mode {
-	case "", config.ModeTLS, config.ModeSplit, config.ModeMux, config.ModeObfs, config.ModeQUIC, config.ModeCamo, config.ModeSSH, config.ModeKCP, config.ModeHop, config.ModeWS, config.ModeXHTTP:
+	case "", config.ModeTLS, config.ModeSplit, config.ModeMux, config.ModeObfs, config.ModeFrag, config.ModeQUIC, config.ModeTurbo, config.ModeCamo, config.ModeSSH, config.ModeKCP, config.ModeHop, config.ModeWS, config.ModeXHTTP:
 	default:
-		return fmt.Errorf("a middle hop can reach the next server with tls, split, mux, obfs, quic, camo, ssh, kcp, hop, ws or xhttp")
+		return fmt.Errorf("a middle hop can reach the next server with tls, split, frag, mux, obfs, quic, turbo, camo, ssh, kcp, hop, ws or xhttp")
 	}
 	cfg.Server.Next = &config.Next{Token: tok.String(), Mode: mode}
 	if err := cfg.Save(); err != nil {

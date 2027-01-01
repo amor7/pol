@@ -35,7 +35,7 @@ func helloCatcher(t *testing.T) (string, <-chan []byte) {
 				if _, err := io.ReadFull(c, h); err != nil {
 					return
 				}
-				rec := make([]byte, 5+int(h[3])<<8|int(h[4]))
+				rec := make([]byte, 5+(int(h[3])<<8|int(h[4])))
 				copy(rec, h)
 				if _, err := io.ReadFull(c, rec[5:]); err != nil {
 					return

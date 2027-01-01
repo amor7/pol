@@ -180,6 +180,11 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 			return tunnel.ListenFakeTCP(extra.FakeTCP)
 		}, tunnel.ProfileFakeTCP)
 	}
+	if err := tunnel.ICMPSupported(); err != nil {
+		log.Info("icmp mode is off here", "why", err)
+	} else {
+		serveKCP("the icmp mode's socket", func() (net.PacketConn, error) { return tunnel.ListenICMP("", sc.Secret) }, tunnel.ProfileICMP)
+	}
 	if sc.DNSDomain != "" {
 		serveKCP("the dns port (UDP 53)", func() (net.PacketConn, error) {
 			pc, err := net.ListenPacket("udp", ":53")
@@ -211,13 +216,16 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 // listening is what the server should be listening on, for `pol status`.
 func listening(sc *config.Server, e config.ExtraPorts) []string {
 	p := strconv.Itoa(config.PortOf(sc.Listen))
-	out := []string{"TCP " + p + " (tls, split, mux, obfs, camo, ws, xhttp, ssh)"}
+	out := []string{"TCP " + p + " (tls, split, frag, shield, mux, obfs, camo, ws, xhttp, ssh)"}
 	if !sc.NoQUIC {
-		out = append(out, "UDP "+p+" (quic)")
+		out = append(out, "UDP "+p+" (quic, turbo)")
 	}
 	out = append(out, "UDP "+strconv.Itoa(e.KCP)+" (kcp)", fmt.Sprintf("UDP %d-%d (hop)", e.HopLo, e.HopHi))
 	if tunnel.FakeTCPSupported() == nil {
 		out = append(out, "TCP "+strconv.Itoa(e.FakeTCP)+" (faketcp)")
+	}
+	if tunnel.ICMPSupported() == nil {
+		out = append(out, "ping (icmp)")
 	}
 	if sc.DNSDomain != "" {
 		out = append(out, "UDP 53 (dns for "+sc.DNSDomain+")")
@@ -284,6 +292,13 @@ func startTunnels(ctx context.Context, r *config.Upstream, dir string, log *slog
 	ssh := tunnel.NewSSHClient(r.Server, r.Fingerprint, r.Secret, sni, log)
 	kcp := tunnel.NewKCPClient(net.JoinHostPort(host, strconv.Itoa(extra.KCP)), r.Secret, log)
 	hop := tunnel.NewHopClient(host, extra.HopLo, extra.HopHi, r.Secret, log)
+	frag := tunnel.NewFragClient(r.Server, r.Fingerprint, r.Secret, sni, 2, log)
+	var speed config.Turbo
+	if r.Turbo != nil {
+		speed = *r.Turbo
+	}
+	turbo := tunnel.NewTurboClient(r.Server, r.Fingerprint, r.Secret, sni, speed.Down, speed.Up, log)
+	icmp := tunnel.NewICMPClient(host, r.Secret, log)
 	ftcp := tunnel.NewFakeTCPClient(host, extra.FakeTCP, r.Secret, log)
 
 	// Every mode keeps connections ready only once a port uses it: kept
@@ -294,6 +309,10 @@ func startTunnels(ctx context.Context, r *config.Upstream, dir string, log *slog
 	add(config.ModeTLS, tls, tls.Status, warmTLS)
 	add(config.ModeSplit, split, split.Status, warmTLS)
 	add(config.ModeQUIC, quic, quic.Status, quic.Watch)
+	add(config.ModeTurbo, turbo, turbo.Status, turbo.Watch)
+	add(config.ModeFrag, frag, frag.Status, frag.Watch)
+	add(config.ModeICMP, icmp, icmp.Status, icmp.Watch).avail = tunnel.ICMPSupported
+	t.addTwin(config.ModeTwin)
 	add(config.ModeMux, t.mux, t.mux.Mode, t.mux.Watch)
 	add(config.ModeObfs, obfs, obfs.Status, obfs.Watch)
 	add(config.ModeCamo, camo, camo.Status, camo.Watch)
@@ -360,6 +379,41 @@ func viaNote(r *config.Upstream) string {
 	return "straight to the server (no CDN set)"
 }
 
+// addTwin sets a twin spec up: "twin" or "twin:a,b".
+func (t *tunnels) addTwin(spec string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.modes[spec] != nil {
+		return
+	}
+	legs := config.TwinModes(spec)
+	tw := &tunnel.Twin{Modes: legs, Log: t.log, Get: func(m string) tunnel.Dialer {
+		if d := t.get(m); d != nil {
+			return d
+		}
+		return nil
+	}}
+	t.modes[spec] = &mode{d: tw, status: func() tunnel.ModeStatus { return tw.Status(t.statusOf) }, watch: func(context.Context) {
+		for _, m := range legs {
+			t.use([]config.Forward{{Mode: m}})
+		}
+	}}
+}
+
+// statusOf is the status of a mode that makes up half of a twin.
+func (t *tunnels) statusOf(name string) tunnel.ModeStatus {
+	t.mu.Lock()
+	m, rl := t.modes[name], t.reverse
+	t.mu.Unlock()
+	switch {
+	case name == config.ModeReverse && rl != nil:
+		return rl.Status()
+	case m == nil || (m.avail != nil && m.avail() != nil):
+		return tunnel.ModeStatus{Err: name + " is not set up here"}
+	}
+	return m.status()
+}
+
 // get is a mode's dialer, or nil when it cannot be used on this relay.
 func (t *tunnels) get(name string) relay.Dialer {
 	if name == config.ModeReverse {
@@ -398,6 +452,9 @@ func (t *tunnels) use(ports []config.Forward) {
 			}
 			t.mu.Unlock()
 			continue
+		}
+		if config.IsTwin(name) {
+			t.addTwin(name)
 		}
 		t.mu.Lock()
 		m := t.modes[name]
@@ -457,7 +514,17 @@ func (t *tunnels) status(r *config.Upstream) []tunnel.ModeStatus {
 		st.Mode = a.Spec
 		out = append(out, st)
 	}
-	for _, name := range config.Modes {
+	names := append([]string(nil), config.Modes...)
+	t.mu.Lock()
+	var twins []string
+	for name := range t.modes {
+		if strings.HasPrefix(name, config.ModeTwin+":") {
+			twins = append(twins, name)
+		}
+	}
+	t.mu.Unlock()
+	sort.Strings(twins)
+	for _, name := range append(names, twins...) {
 		if name == config.ModeAuto {
 			continue
 		}
@@ -489,7 +556,10 @@ func (t *tunnels) status(r *config.Upstream) []tunnel.ModeStatus {
 				st = tunnel.ModeStatus{Note: "not available here: " + m.avail().Error()}
 			default:
 				st = m.status()
-				if !on && !st.Up && st.Err == "" && st.Note == "" {
+				if config.IsTwin(name) && !on {
+					st = tunnel.ModeStatus{Open: st.Open}
+				}
+				if !on && !st.Up && st.Err == "" && (st.Note == "" || name == config.ModeTurbo) {
 					st.Note = "connects once a port uses it"
 				}
 			}
@@ -666,6 +736,8 @@ func runRelay(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 				return 0, 0, errors.New("dns mode is not set up (`pol dns`)")
 			case config.ModeFakeTCP:
 				return 0, 0, tunnel.FakeTCPSupported()
+			case config.ModeICMP:
+				return 0, 0, tunnel.ICMPSupported()
 			}
 			return 0, 0, errors.New("unknown mode " + name)
 		}
@@ -746,7 +818,7 @@ func tunnelChanged(a, b *config.Upstream) bool {
 	if a.Server != b.Server || a.Fingerprint != b.Fingerprint || a.Secret != b.Secret || a.SNI != b.SNI || a.Conns != b.Conns || a.SplitConns != b.SplitConns || a.Camo != b.Camo {
 		return true
 	}
-	return !same(a.CDN, b.CDN) || !same(a.Reverse, b.Reverse) || !same(a.DNS, b.DNS) || a.Extra != b.Extra
+	return !same(a.CDN, b.CDN) || !same(a.Reverse, b.Reverse) || !same(a.DNS, b.DNS) || !same(a.Turbo, b.Turbo) || a.Extra != b.Extra
 }
 
 // speedTest moves mb megabytes each way over streams connections at once
